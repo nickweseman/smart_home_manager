@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0b1120" />
+  <title>Smart Home Manager</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/css/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1>Smart Home</h1>
+      <span id="mode-badge" class="badge badge-muted">Loading…</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-scan" class="btn btn-ghost btn-sm" type="button">Scan</button>
+      <button id="btn-panic" class="btn btn-danger btn-sm" type="button">Release All</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <section id="tab-groups" class="tab-panel active">
+      <div class="section-header">
+        <h2>Groups</h2>
+        <button id="btn-new-group" class="btn btn-primary btn-sm" type="button">+ Group</button>
+      </div>
+      <div id="groups-list" class="card-list"></div>
+    </section>
+
+    <section id="tab-devices" class="tab-panel">
+      <div class="section-header">
+        <h2>Devices</h2>
+        <button id="btn-add-device" class="btn btn-ghost btn-sm" type="button">+ Add</button>
+      </div>
+      <div class="search-row">
+        <input id="device-search" type="search" placeholder="Search name, IP, MAC…" autocomplete="off" />
+      </div>
+      <div id="device-filters" class="chip-row">
+        <button class="chip active" data-filter="all" type="button">All</button>
+        <button class="chip" data-filter="blocked" type="button">Paused</button>
+        <button class="chip" data-filter="online" type="button">Online</button>
+        <button class="chip" data-filter="unassigned" type="button">Unassigned</button>
+        <button class="chip" data-filter="protected" type="button">Protected</button>
+      </div>
+      <div id="devices-list" class="card-list"></div>
+    </section>
+
+    <section id="tab-schedules" class="tab-panel">
+      <div class="section-header">
+        <h2>Schedules</h2>
+        <button id="btn-new-schedule" class="btn btn-primary btn-sm" type="button">+ Schedule</button>
+      </div>
+      <div id="schedules-list" class="card-list"></div>
+    </section>
+
+    <section id="tab-activity" class="tab-panel">
+      <div class="section-header">
+        <h2>Status &amp; Activity</h2>
+      </div>
+      <div id="status-card" class="card status-card"></div>
+      <h3 class="subheading">Recent Activity</h3>
+      <div id="audit-list" class="card-list"></div>
+    </section>
+  </main>
+
+  <nav class="tabbar" aria-label="Main navigation">
+    <button class="tab-btn active" data-tab="groups" type="button">Groups</button>
+    <button class="tab-btn" data-tab="devices" type="button">Devices</button>
+    <button class="tab-btn" data-tab="schedules" type="button">Schedules</button>
+    <button class="tab-btn" data-tab="activity" type="button">Status</button>
+  </nav>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-sheet" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="modal-title">Action</h3>
+        <button id="modal-close" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/js/app.js"></script>
+</body>
+</html>
