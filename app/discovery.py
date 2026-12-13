@@ -357,7 +357,7 @@ def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
     return list(devices.values())
 
 
-def fetch_bgw320_devices(gateway_ip: str = "192.168.1.254", timeout: float = 5.0) -> list[DiscoveredDevice]:
+def fetch_bgw320_devices(gateway_ip: str = "192.168.1.254", timeout: float = 10.0) -> list[DiscoveredDevice]:
     """Read-only HTTP GET to the BGW320-500 unauthenticated devices.ha status page."""
     url = f"http://{gateway_ip}/cgi-bin/devices.ha"
     response = httpx.get(url, timeout=timeout, follow_redirects=True)

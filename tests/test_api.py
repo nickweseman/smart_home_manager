@@ -41,7 +41,9 @@ def test_full_device_group_override_shortcut_and_panic_flow(tmp_path: Path):
         r_sc = client.post("/api/shortcuts/group/Kids/block?minutes=60")
         assert r_sc.status_code == 200
 
-        state = client.get("/api/state").json()
+        state_res = client.get("/api/state")
+        assert "no-store" in state_res.headers.get("cache-control", "")
+        state = state_res.json()
         noah = next(d for d in state["devices"] if d["id"] == d1)
         assert noah["blocked"] is True
         assert state["enforcer"]["active_targets"] == 1
@@ -105,7 +107,9 @@ def test_favorites_delete_and_legacy_db_migration(tmp_path: Path):
     cfg = Settings(enforcer="noop", db_path=db_path)
     app = create_app(cfg=cfg, start_background=False)
     with TestClient(app) as client:
-        state = client.get("/api/state").json()
+        state_res = client.get("/api/state")
+        assert "no-store" in state_res.headers.get("cache-control", "")
+        state = state_res.json()
         assert len(state["devices"]) == 1
         sw = state["devices"][0]
         assert sw["favorite"] is False

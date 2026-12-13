@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -154,6 +154,16 @@ def create_app(
     app.state.db = db
     app.state.enforcer = active_enforcer
     app.state.reconciler = reconciler
+
+    @app.middleware("http")
+    async def no_cache_api_middleware(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        elif request.url.path in ("/", "/index.html") or request.url.path.startswith(("/js/", "/css/")):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     def _insert_manual_rule(
         conn,

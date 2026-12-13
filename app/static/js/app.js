@@ -30,6 +30,7 @@
 
   async function api(path, options = {}) {
     const res = await fetch(path, {
+      cache: "no-store",
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
     });
@@ -76,7 +77,7 @@
 
   async function loadState(silent = false) {
     try {
-      state.data = await api("/api/state");
+      state.data = await api(`/api/state?_t=${Date.now()}`);
       render();
     } catch (err) {
       if (!silent) showToast(`Failed to load state: ${err.message}`, true);
@@ -421,7 +422,11 @@
       `
     );
 
+    let busy = false;
     const submit = async (mins) => {
+      if (busy) return;
+      busy = true;
+      document.querySelectorAll("#modal-body button").forEach((b) => (b.disabled = true));
       try {
         const endpoint =
           targetType === "group"
@@ -435,6 +440,8 @@
         showToast(`${verb} applied to ${label}`);
         await loadState();
       } catch (err) {
+        busy = false;
+        document.querySelectorAll("#modal-body button").forEach((b) => (b.disabled = false));
         showToast(err.message, true);
       }
     };
@@ -1013,6 +1020,9 @@
 
   wireEvents();
   loadState();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !state.modalOpen) loadState(true);
+  });
   setInterval(() => {
     if (!state.modalOpen) loadState(true);
   }, 15000);
