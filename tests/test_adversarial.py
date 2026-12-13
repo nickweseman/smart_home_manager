@@ -532,16 +532,16 @@ def test_bgw_parser_drops_blackhole_mac():
     html = f"""
     <table>
       <tr><th>MAC Address</th><td>{BLACKHOLE_MAC.upper()}</td></tr>
-      <tr><th>IPv4 Address / Name</th><td>192.168.1.91 / unknown</td></tr>
+      <tr><th>IPv4 Address / Name</th><td>192.168.1.200 / unknown</td></tr>
       <tr><th>Status</th><td>on</td></tr>
     </table>
     <table>
-      <tr><th>MAC Address</th><td>aa:bb:cc:00:00:91</td></tr>
-      <tr><th>IPv4 Address / Name</th><td>192.168.1.91 / shield</td></tr>
+      <tr><th>MAC Address</th><td>aa:bb:cc:00:00:c8</td></tr>
+      <tr><th>IPv4 Address / Name</th><td>192.168.1.200 / media-box</td></tr>
       <tr><th>Status</th><td>on</td></tr>
     </table>
     """
-    assert [d.mac for d in parse_bgw320_devices_html(html)] == ["aa:bb:cc:00:00:91"]
+    assert [d.mac for d in parse_bgw320_devices_html(html)] == ["aa:bb:cc:00:00:c8"]
 
 
 def test_merge_drops_blackhole_and_non_unicast_from_every_source():
@@ -549,7 +549,7 @@ def test_merge_drops_blackhole_and_non_unicast_from_every_source():
     from app.enforcers.arp import BLACKHOLE_MAC
 
     bad = [
-        DiscoveredDevice(BLACKHOLE_MAC, "192.168.1.91", active=True),
+        DiscoveredDevice(BLACKHOLE_MAC, "192.168.1.200", active=True),
         DiscoveredDevice("ff:ff:ff:ff:ff:ff", "192.168.1.92", active=True),
     ]
     merged = _merge_discovered_devices(bad, bad, bad)
@@ -572,13 +572,13 @@ def test_paused_device_keeps_its_ip_when_gateway_reports_blackhole_mac(tmp_path:
     monkeypatch.setattr(discovery, "get_local_host_ip", lambda gw: "192.168.1.10")
     monkeypatch.setattr(discovery, "lookup_mac_vendor", lambda mac: "")
 
-    real = "aa:bb:cc:00:00:91"
+    real = "aa:bb:cc:00:00:c8"
     scans = [
-        [DiscoveredDevice(real, "192.168.1.91", "shield", active=True)],
+        [DiscoveredDevice(real, "192.168.1.200", "media-box", active=True)],
         # Block is live: the router now maps the paused IP to our blackhole MAC.
         [
-            DiscoveredDevice(real, "192.168.1.91", "shield", active=False),
-            DiscoveredDevice(BLACKHOLE_MAC, "192.168.1.91", "", "Ethernet", active=True),
+            DiscoveredDevice(real, "192.168.1.200", "media-box", active=False),
+            DiscoveredDevice(BLACKHOLE_MAC, "192.168.1.200", "", "Ethernet", active=True),
         ],
     ]
     for scan in scans:
@@ -588,7 +588,7 @@ def test_paused_device_keeps_its_ip_when_gateway_reports_blackhole_mac(tmp_path:
     with db.connect() as conn:
         rows = {r["mac"]: r for r in conn.execute("SELECT mac, last_ip FROM devices")}
     assert BLACKHOLE_MAC not in rows
-    assert rows[real]["last_ip"] == "192.168.1.91"
+    assert rows[real]["last_ip"] == "192.168.1.200"
 
 
 def test_sync_purges_existing_blackhole_device_record(tmp_path: Path, monkeypatch):
@@ -601,7 +601,7 @@ def test_sync_purges_existing_blackhole_device_record(tmp_path: Path, monkeypatc
     db.init()
     with db.connect() as conn:
         conn.execute(
-            "INSERT INTO devices (mac, name, last_ip, active, last_seen) VALUES (?, 'Private Device (00:01)', '192.168.1.91', 1, '2026-01-01T00:00:00Z')",
+            "INSERT INTO devices (mac, name, last_ip, active, last_seen) VALUES (?, 'Private Device (00:01)', '192.168.1.200', 1, '2026-01-01T00:00:00Z')",
             (BLACKHOLE_MAC,),
         )
         dev_id = conn.execute("SELECT id FROM devices WHERE mac = ?", (BLACKHOLE_MAC,)).fetchone()["id"]
@@ -621,12 +621,12 @@ def test_sniffer_logs_when_target_comes_online(caplog):
 
     enf = _arp_enf()
     enf._poison_target = lambda t: None
-    target = BlockedTarget(1, "aa:bb:cc:00:00:91", "192.168.1.91", "shield")
+    target = BlockedTarget(1, "aa:bb:cc:00:00:c8", "192.168.1.200", "media-box")
     enf._targets[target.mac] = target
 
     class FakeArp:
         op = 1
-        hwsrc = "aa:bb:cc:00:00:91"
+        hwsrc = "aa:bb:cc:00:00:c8"
         pdst = GW
 
     class FakePkt:
