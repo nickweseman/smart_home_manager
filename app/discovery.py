@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import socket
@@ -10,8 +11,9 @@ from dataclasses import dataclass
 import httpx
 from bs4 import BeautifulSoup
 
-from app.config import Settings, normalize_mac
+from app.config import Settings, is_valid_unicast_mac, normalize_mac
 from app.db import Database, utc_now_iso
+from app.enforcers.arp import BLACKHOLE_MAC
 
 logger = logging.getLogger("shm.discovery")
 
@@ -116,7 +118,7 @@ def clean_connection_type(raw: str) -> str:
         return "Ethernet (1G)"
     if "100mbps" in low:
         return "Ethernet (100M)"
-    if "2500mbps" in low or "5000mbps" in low:
+    if "2500mbps" in low or "5000mbps" in low or "ethernet" in low:
         return "Ethernet"
     if low == "pending":
         return "Pending"
@@ -264,7 +266,9 @@ def _finalize_kv_record(kv: dict[str, str]) -> DiscoveredDevice | None:
             if v and v.lower() not in ("unknown", "none", "-", "n/a"):
                 hostname_val = v
         elif "connection" in k or "interface" in k:
-            conn_val = clean_connection_type(v)
+            cleaned_conn = clean_connection_type(v)
+            if cleaned_conn:
+                conn_val = cleaned_conn
         elif "status" in k:
             low = v.lower()
             if low in ("off", "inactive", "disconnected", "down"):
@@ -365,6 +369,115 @@ def fetch_bgw320_devices(gateway_ip: str = "192.168.1.254", timeout: float = 10.
     return parse_bgw320_devices_html(response.text)
 
 
+def _is_usable_lan_ip(ip: str, network: ipaddress.IPv4Network | None = None) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    if addr.is_multicast or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
+        return False
+    if ip.endswith(".0") or ip.endswith(".255"):
+        return False
+    if network is not None:
+        if addr not in network or addr == network.network_address or addr == network.broadcast_address:
+            return False
+    return True
+
+
+def _resolve_lan_network(
+    gateway_ip: str = "192.168.1.254",
+    interface: str = "",
+) -> tuple[ipaddress.IPv4Network, str]:
+    """Resolve the local LAN IPv4 subnet and Scapy interface for `gateway_ip`.
+
+    Caps the scanned network to at most /22 (1022 hosts) and falls back to
+    `<gateway_ip>/24` if the route table does not yield a directly connected subnet.
+    """
+    fallback_net = ipaddress.IPv4Network(f"{gateway_ip}/24", strict=False)
+    try:
+        gw_addr = ipaddress.IPv4Address(gateway_ip)
+    except ValueError:
+        return fallback_net, interface
+
+    try:
+        from scapy.all import conf
+
+        iface = interface or str(conf.route.route(gateway_ip)[0] or conf.iface)
+        best: tuple[int, int, ipaddress.IPv4Network] | None = None
+        for route in getattr(conf.route, "routes", ()):
+            if len(route) < 4:
+                continue
+            net_int, mask_int, gw_str, r_iface = route[0], route[1], str(route[2]), str(route[3])
+            if gw_str != "0.0.0.0" or mask_int in (0, 0xFFFFFFFF):
+                continue
+            try:
+                net_addr = ipaddress.IPv4Address(net_int)
+                mask_addr = ipaddress.IPv4Address(mask_int)
+                net = ipaddress.IPv4Network(f"{net_addr}/{mask_addr}", strict=False)
+            except ValueError:
+                continue
+            if gw_addr not in net or net.prefixlen < 22:
+                continue
+            iface_match = 1 if (iface and r_iface == iface) else 0
+            cand = (iface_match, net.prefixlen, net)
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+        if best is not None:
+            return best[2], iface
+        return fallback_net, iface
+    except Exception:
+        return fallback_net, interface
+
+
+def _parse_arp_responses(
+    responses,
+    network: ipaddress.IPv4Network | None = None,
+) -> list[DiscoveredDevice]:
+    """Extract valid unicast LAN devices from Scapy `srp()` ARP `(sent, recv)` pairs."""
+    by_mac: dict[str, DiscoveredDevice] = {}
+    for _, recv in responses:
+        mac = normalize_mac(getattr(recv, "hwsrc", ""))
+        ip = str(getattr(recv, "psrc", "")).strip()
+        if not is_valid_unicast_mac(mac) or mac == BLACKHOLE_MAC:
+            continue
+        if not _is_usable_lan_ip(ip, network=network):
+            continue
+        by_mac[mac] = DiscoveredDevice(mac=mac, ip=ip, active=True)
+    return list(by_mac.values())
+
+
+def scan_lan_arp(
+    gateway_ip: str = "192.168.1.254",
+    interface: str = "",
+    timeout: float = 1.5,
+    retry: int = 1,
+    inter: float = 0.002,
+) -> list[DiscoveredDevice]:
+    """Active Layer-2 ARP sweep across the local LAN subnet.
+
+    Finds live wired Ethernet and Wi-Fi devices (including devices behind switches or
+    AP-mode mesh nodes that BGW320 `devices.ha` omits, marks off, or gives stale IPs).
+    Degrades gracefully to `[]` if Scapy/Npcap or packet-capture privileges are unavailable.
+    """
+    try:
+        from scapy.all import ARP, Ether, srp
+
+        network, iface = _resolve_lan_network(gateway_ip, interface=interface)
+        ans, _ = srp(
+            Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=str(network)),
+            iface=iface or None,
+            timeout=timeout,
+            retry=retry,
+            inter=inter,
+            multi=True,
+            verbose=False,
+        )
+        return _parse_arp_responses(ans, network=network)
+    except Exception as exc:
+        logger.warning("Active LAN ARP sweep unavailable: %s", exc)
+        return []
+
+
 def parse_os_arp_table(output: str) -> list[DiscoveredDevice]:
     """Parse Windows/Linux `arp -a` output as a fallback discovery source."""
     devices: dict[str, DiscoveredDevice] = {}
@@ -375,10 +488,10 @@ def parse_os_arp_table(output: str) -> list[DiscoveredDevice]:
             continue
         ip = ip_m.group(0)
         mac = normalize_mac(mac_m.group(0))
-        # Skip broadcast / multicast entries
-        if mac == "ff:ff:ff:ff:ff:ff" or mac.startswith("01:00:5e") or mac.startswith("33:33"):
+        # Skip broadcast, multicast, null, or our own ARP enforcer blackhole MAC
+        if not is_valid_unicast_mac(mac) or mac == BLACKHOLE_MAC:
             continue
-        if ip.endswith(".255") or ip.startswith("224.") or ip.startswith("239."):
+        if not _is_usable_lan_ip(ip):
             continue
         devices[mac] = DiscoveredDevice(mac=mac, ip=ip, active=True)
     return list(devices.values())
@@ -393,32 +506,88 @@ def read_local_arp_devices() -> list[DiscoveredDevice]:
         return []
 
 
-def discover_lan_devices(gateway_ip: str = "192.168.1.254") -> tuple[list[DiscoveredDevice], str]:
-    """Discover LAN devices from BGW320 devices.ha (read-only), falling back to OS ARP cache."""
+def _merge_discovered_devices(
+    bgw_devices: list[DiscoveredDevice],
+    arp_scan_devices: list[DiscoveredDevice],
+    os_arp_devices: list[DiscoveredDevice],
+) -> list[DiscoveredDevice]:
+    """Merge BGW320 metadata with live L2 ARP sweep results and passive OS ARP cache.
+
+    BGW320 `devices.ha` supplies hostnames, connection labels, and offline history, while
+    live L2 ARP replies are authoritative for which devices are currently online and what
+    IPv4 address they actually hold (fixing BGW320's stale/missing Ethernet entries).
+    """
     by_mac: dict[str, DiscoveredDevice] = {}
-    source = "bgw320"
+    for d in bgw_devices:
+        by_mac[d.mac] = DiscoveredDevice(
+            mac=d.mac,
+            ip=d.ip,
+            hostname=d.hostname,
+            connection_type=d.connection_type,
+            active=d.active,
+        )
 
-    try:
-        bgw_devices = fetch_bgw320_devices(gateway_ip)
-        for d in bgw_devices:
-            by_mac[d.mac] = d
-    except Exception as exc:
-        logger.warning("BGW320 discovery (%s/cgi-bin/devices.ha) unavailable: %s", gateway_ip, exc)
-        source = "arp-cache"
+    for live in arp_scan_devices:
+        if live.mac not in by_mac:
+            by_mac[live.mac] = DiscoveredDevice(
+                mac=live.mac,
+                ip=live.ip,
+                hostname=live.hostname,
+                connection_type=live.connection_type,
+                active=True,
+            )
+        else:
+            existing = by_mac[live.mac]
+            existing.active = True
+            if live.ip:
+                existing.ip = live.ip
+            if existing.connection_type == "Pending":
+                existing.connection_type = ""
 
-    # Merge OS ARP table entries (fills in missing IPs or acts as full fallback)
-    for arp_dev in read_local_arp_devices():
+    for arp_dev in os_arp_devices:
         if arp_dev.mac not in by_mac:
             by_mac[arp_dev.mac] = arp_dev
         elif not by_mac[arp_dev.mac].ip and arp_dev.ip:
             by_mac[arp_dev.mac].ip = arp_dev.ip
 
-    return list(by_mac.values()), source
+    return list(by_mac.values())
+
+
+def discover_lan_devices(
+    gateway_ip: str = "192.168.1.254",
+    interface: str = "",
+) -> tuple[list[DiscoveredDevice], str]:
+    """Discover LAN devices via BGW320 devices.ha + active L2 ARP sweep + OS ARP cache."""
+    bgw_devices: list[DiscoveredDevice] = []
+    bgw_ok = False
+    try:
+        bgw_devices = fetch_bgw320_devices(gateway_ip)
+        bgw_ok = True
+    except Exception as exc:
+        logger.warning("BGW320 discovery (%s/cgi-bin/devices.ha) unavailable: %s", gateway_ip, exc)
+
+    arp_scan_devices = scan_lan_arp(gateway_ip, interface=interface)
+    os_arp_devices = read_local_arp_devices()
+
+    merged = _merge_discovered_devices(bgw_devices, arp_scan_devices, os_arp_devices)
+    if bgw_ok and arp_scan_devices:
+        source = "bgw320+arp"
+    elif bgw_ok:
+        source = "bgw320"
+    elif arp_scan_devices:
+        source = "arp-scan"
+    else:
+        source = "arp-cache"
+
+    return merged, source
 
 
 def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
     """Upsert discovered LAN devices into SQLite and enforce gateway/host auto-protection."""
-    discovered, source = discover_lan_devices(cfg.gateway_ip)
+    if cfg.interface:
+        discovered, source = discover_lan_devices(cfg.gateway_ip, interface=cfg.interface)
+    else:
+        discovered, source = discover_lan_devices(cfg.gateway_ip)
     host_macs = get_local_host_macs(cfg.gateway_ip)
     host_ip = get_local_host_ip(cfg.gateway_ip)
     now_iso = utc_now_iso()
@@ -426,7 +595,9 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
     discovered_macs = {d.mac for d in discovered}
 
     with db.connect() as conn:
-        for dev in discovered:
+        # Process inactive records before active ones so an active device's IP claim
+        # always clears stale IPs from offline records even within the same scan batch.
+        for dev in sorted(discovered, key=lambda d: 1 if d.active else 0):
             mac = normalize_mac(dev.mac)
             if not mac:
                 continue
@@ -491,7 +662,11 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
                         hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
                         vendor = CASE WHEN ? != '' THEN ? ELSE vendor END,
                         last_ip = CASE WHEN ? != '' THEN ? ELSE last_ip END,
-                        connection_type = CASE WHEN ? != '' THEN ? ELSE connection_type END,
+                        connection_type = CASE
+                            WHEN ? != '' THEN ?
+                            WHEN connection_type = 'Pending' AND ? = 1 THEN ''
+                            ELSE connection_type
+                        END,
                         active = ?,
                         last_seen = CASE WHEN ? = 1 THEN ? ELSE last_seen END,
                         protected = ?
@@ -507,6 +682,7 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
                         effective_ip,
                         conn_label,
                         conn_label,
+                        1 if dev.active else 0,
                         1 if dev.active else 0,
                         1 if dev.active else 0,
                         now_iso,

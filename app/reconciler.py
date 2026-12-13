@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from datetime import datetime, timezone
 
 from app.config import Settings, normalize_mac
@@ -22,6 +23,7 @@ class Reconciler:
         self.cfg = cfg
         self._trigger = asyncio.Event()
         self._stop = asyncio.Event()
+        self._discover_lock = threading.Lock()
         self._tasks: list[asyncio.Task] = []
         self._last_reconcile_at: str = ""
         self._last_discovery_at: str = ""
@@ -163,10 +165,11 @@ class Reconciler:
         return resolved
 
     def discover_once(self) -> tuple[int, str]:
-        count, source = sync_discovered_devices(self.db, self.cfg)
-        self._last_discovery_at = utc_now_iso()
-        self._last_discovery_source = source
-        return count, source
+        with self._discover_lock:
+            count, source = sync_discovered_devices(self.db, self.cfg)
+            self._last_discovery_at = utc_now_iso()
+            self._last_discovery_source = source
+            return count, source
 
     async def _reconcile_loop(self) -> None:
         while not self._stop.is_set():

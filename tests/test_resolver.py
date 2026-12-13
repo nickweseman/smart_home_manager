@@ -3,7 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from app.discovery import (
+    DiscoveredDevice,
+    _merge_discovered_devices,
+    _parse_arp_responses,
     clean_connection_type,
+    discover_lan_devices,
     is_generic_device_name,
     is_randomized_mac,
     parse_bgw320_devices_html,
@@ -322,3 +326,178 @@ def test_arp_enforcer_uses_blackhole_mac_and_guards_host_and_gateway():
         assert eth_kw["src"] == BLACKHOLE_MAC
         assert arp_kw["hwsrc"] == BLACKHOLE_MAC
         assert arp_kw["hwsrc"] != enf.host_mac
+
+
+def test_parse_arp_responses_filters_blackhole_multicast_and_bad_ips():
+    import ipaddress
+
+    from app.enforcers.arp import BLACKHOLE_MAC
+
+    class FakeReply:
+        def __init__(self, hwsrc: str, psrc: str):
+            self.hwsrc = hwsrc
+            self.psrc = psrc
+
+    net = ipaddress.IPv4Network("192.168.1.0/24")
+    responses = [
+        (None, FakeReply(BLACKHOLE_MAC, "192.168.1.80")),
+        (None, FakeReply("00:11:22:33:44:80", "192.168.1.80")),  # real reply after looped-back blackhole
+        (None, FakeReply("ff:ff:ff:ff:ff:ff", "192.168.1.81")),
+        (None, FakeReply("01:00:5e:00:00:fb", "192.168.1.82")),
+        (None, FakeReply("00:00:00:00:00:00", "192.168.1.83")),
+        (None, FakeReply("00:11:22:33:44:84", "192.168.1.255")),  # broadcast IP
+        (None, FakeReply("00:11:22:33:44:85", "192.168.2.50")),   # outside subnet
+        (None, FakeReply("00:11:22:33:44:86", "169.254.1.10")),   # link-local
+        (None, FakeReply("AA-BB-CC-00-00-99", "192.168.1.99")),
+    ]
+    found = _parse_arp_responses(responses, network=net)
+    assert {d.mac: d.ip for d in found} == {
+        "00:11:22:33:44:80": "192.168.1.80",
+        "aa:bb:cc:00:00:99": "192.168.1.99",
+    }
+    assert all(d.active for d in found)
+
+
+def test_parse_os_arp_table_ignores_blackhole_and_link_local():
+    from app.enforcers.arp import BLACKHOLE_MAC
+
+    sample = f"""
+Interface: 192.168.1.10 --- 0x6
+  Internet Address      Physical Address      Type
+  192.168.1.80          {BLACKHOLE_MAC.replace(':', '-')}     dynamic
+  169.254.10.20         00-11-22-33-44-55     dynamic
+  127.0.0.1             00-11-22-33-44-56     static
+  192.168.1.85          00-11-22-33-44-57     dynamic
+"""
+    devs = parse_os_arp_table(sample)
+    assert {d.mac: d.ip for d in devs} == {"00:11:22:33:44:57": "192.168.1.85"}
+
+
+def test_merge_discovered_devices_promotes_ethernet_and_fixes_stale_bgw():
+    bgw = [
+        # BGW320 falsely marks an Ethernet device offline with no IP
+        DiscoveredDevice("00:11:22:33:44:01", "", "media-box", "Ethernet (1G)", active=False),
+        # BGW320 has a stale DHCP IP for an active Ethernet hub
+        DiscoveredDevice("00:11:22:33:44:02", "192.168.1.104", "hub", "Ethernet (1G)", active=False),
+        # BGW320 shows Pending with no IP
+        DiscoveredDevice("00:11:22:33:44:03", "", "sensor", "Pending", active=False),
+        # Genuinely offline device
+        DiscoveredDevice("00:11:22:33:44:04", "", "old-phone", "Wi-Fi 5 GHz", active=False),
+    ]
+    arp_scan = [
+        DiscoveredDevice("00:11:22:33:44:01", "192.168.1.114", active=True),
+        DiscoveredDevice("00:11:22:33:44:02", "192.168.1.90", active=True),
+        DiscoveredDevice("00:11:22:33:44:03", "192.168.1.92", active=True),
+        # Brand-new wired Ethernet device completely omitted by BGW320
+        DiscoveredDevice("00:11:22:33:44:05", "192.168.1.120", active=True),
+    ]
+    os_arp = [
+        # Stale Windows cache entry must NOT overwrite fresh ARP sweep IP
+        DiscoveredDevice("00:11:22:33:44:02", "192.168.1.104", active=True),
+        # Extra device only in local cache
+        DiscoveredDevice("00:11:22:33:44:06", "192.168.1.121", active=True),
+    ]
+    merged = {d.mac: d for d in _merge_discovered_devices(bgw, arp_scan, os_arp)}
+
+    assert merged["00:11:22:33:44:01"].active is True
+    assert merged["00:11:22:33:44:01"].ip == "192.168.1.114"
+    assert merged["00:11:22:33:44:01"].hostname == "media-box"
+    assert merged["00:11:22:33:44:01"].connection_type == "Ethernet (1G)"
+
+    assert merged["00:11:22:33:44:02"].active is True
+    assert merged["00:11:22:33:44:02"].ip == "192.168.1.90"
+
+    assert merged["00:11:22:33:44:03"].active is True
+    assert merged["00:11:22:33:44:03"].ip == "192.168.1.92"
+    assert merged["00:11:22:33:44:03"].connection_type == ""
+
+    assert merged["00:11:22:33:44:04"].active is False
+    assert merged["00:11:22:33:44:04"].ip == ""
+
+    assert merged["00:11:22:33:44:05"].active is True
+    assert merged["00:11:22:33:44:05"].ip == "192.168.1.120"
+
+    assert merged["00:11:22:33:44:06"].ip == "192.168.1.121"
+
+
+def test_discover_lan_devices_source_labels(monkeypatch):
+    from app import discovery
+
+    monkeypatch.setattr(
+        discovery,
+        "fetch_bgw320_devices",
+        lambda gw: [DiscoveredDevice("00:11:22:33:44:01", "", "box", active=False)],
+    )
+    monkeypatch.setattr(
+        discovery,
+        "scan_lan_arp",
+        lambda gw, interface="": [DiscoveredDevice("00:11:22:33:44:01", "192.168.1.50", active=True)],
+    )
+    monkeypatch.setattr(discovery, "read_local_arp_devices", lambda: [])
+
+    devs, src = discover_lan_devices("192.168.1.254")
+    assert src == "bgw320+arp"
+    assert len(devs) == 1 and devs[0].active is True and devs[0].ip == "192.168.1.50"
+
+    # Graceful fallback when ARP sweep returns empty
+    monkeypatch.setattr(discovery, "scan_lan_arp", lambda gw, interface="": [])
+    _, src2 = discover_lan_devices("192.168.1.254")
+    assert src2 == "bgw320"
+
+    # Fallback to arp-scan when BGW320 is unreachable
+    def _boom(_gw):
+        raise RuntimeError("unreachable")
+
+    monkeypatch.setattr(discovery, "fetch_bgw320_devices", _boom)
+    monkeypatch.setattr(
+        discovery,
+        "scan_lan_arp",
+        lambda gw, interface="": [DiscoveredDevice("00:11:22:33:44:02", "192.168.1.60", active=True)],
+    )
+    devs3, src3 = discover_lan_devices("192.168.1.254")
+    assert src3 == "arp-scan"
+    assert len(devs3) == 1 and devs3[0].ip == "192.168.1.60"
+
+
+def test_bgw_empty_connection_speed_does_not_wipe_connection_type():
+    html = """
+    <table>
+      <tr><th>MAC Address</th><td>00:11:22:33:44:aa</td></tr>
+      <tr><th>Name</th><td>wired-box</td></tr>
+      <tr><th>Connection Type</th><td>Ethernet LAN-1</td></tr>
+      <tr><th>Connection Speed</th><td></td></tr>
+      <tr><th>Status</th><td>on</td></tr>
+    </table>
+    """
+    devs = parse_bgw320_devices_html(html)
+    assert len(devs) == 1
+    assert devs[0].connection_type == "Ethernet"
+    assert clean_connection_type("Ethernet LAN-1") == "Ethernet"
+
+
+def test_sync_active_device_beats_inactive_stale_ip_in_same_batch(tmp_path, monkeypatch):
+    from app import discovery
+    from app.config import Settings
+    from app.db import Database
+
+    cfg = Settings(enforcer="noop", db_path=tmp_path / "batch.db", gateway_ip="192.168.1.254")
+    db = Database(cfg.db_path)
+    db.init()
+    monkeypatch.setattr(discovery, "get_local_host_macs", lambda gw: frozenset({"00:00:00:aa:aa:aa"}))
+    monkeypatch.setattr(discovery, "get_local_host_ip", lambda gw: "192.168.1.10")
+    monkeypatch.setattr(discovery, "lookup_mac_vendor", lambda mac: "")
+
+    # Active device appears BEFORE offline device claiming the same IP in the returned list
+    batch = [
+        DiscoveredDevice("00:11:22:33:44:10", "192.168.1.90", "new-owner", active=True),
+        DiscoveredDevice("00:11:22:33:44:11", "192.168.1.90", "old-owner", active=False),
+    ]
+    monkeypatch.setattr(discovery, "discover_lan_devices", lambda gw: (batch, "bgw320+arp"))
+    discovery.sync_discovered_devices(db, cfg)
+
+    with db.connect() as conn:
+        rows = {r["mac"]: dict(r) for r in conn.execute("SELECT mac, last_ip, active FROM devices")}
+    assert rows["00:11:22:33:44:10"]["last_ip"] == "192.168.1.90"
+    assert rows["00:11:22:33:44:10"]["active"] == 1
+    assert rows["00:11:22:33:44:11"]["last_ip"] == ""
+    assert rows["00:11:22:33:44:11"]["active"] == 0
