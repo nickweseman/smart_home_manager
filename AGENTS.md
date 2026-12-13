@@ -16,11 +16,13 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   3. Live `scripts/test_arp_block.py` verified from wired Ethernet PC against a Wi-Fi laptop behind
      the BGW320 + AP-mode mesh: streaming stopped cleanly once buffer drained and recovered nearly
      immediately on `Ctrl+C`.
-- **Phase 1 (core webapp, SQLite, reconciler, ARP enforcer, mobile PWA):** **IN PROGRESS** —
-  implemented and unit-tested (`pytest`); ready for local dry-run (`SHM_ENFORCER=noop`) and live
-  LAN (`SHM_ENFORCER=arp`) testing in the browser and on iPhone over home Wi-Fi.
-- **Phase 2 (remote access & Windows service):** Tailscale (`tailscale serve 8000`), iOS Home Screen
-  PWA + iOS Shortcuts, and Windows Startup service (NSSM / Task Scheduler) — not started yet.
+- **Phase 1 (core webapp, SQLite, reconciler, ARP enforcer, mobile PWA):** **DONE & VERIFIED.**
+  - Live group/device pause, Favorite Devices on Groups tab, OUI vendor naming, smart sorting,
+    and device deletion verified on live LAN with `SHM_ENFORCER=arp`.
+- **Phase 2 (remote access & Windows service):** **IN PROGRESS** — Windows Task Scheduler startup
+  scripts (`scripts/install_service.ps1`, `scripts/uninstall_service.ps1`, `scripts/run_server.ps1`)
+  and PWA icon/docs added; ready for Tailscale (`tailscale serve --bg 8000`), iOS Home Screen PWA
+  (+ optional iOS Shortcuts), and service installation verification.
 - **Fallback (no longer needed unless edge cases appear):** `app/enforcers/bgw_packetfilter.py`
   behind `BaseEnforcer` remains an option without touching the DB schema, resolver, API, or UI.
 
@@ -42,6 +44,9 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 - `scripts/`:
   - `discover_bgw.py`: Standalone read-only discovery check against `192.168.1.254/cgi-bin/devices.ha`.
   - `test_arp_block.py`: Standalone 5-minute single-device ARP smoke test with clean ARP restoration.
+  - `run_server.ps1`: Log-rotating uvicorn launcher used by Task Scheduler.
+  - `install_service.ps1` / `uninstall_service.ps1`: Register/remove the `SmartHomeManager` Windows
+    Startup scheduled task (`NT AUTHORITY\SYSTEM`, highest privileges, no 72h timeout).
 - `docs/data-model.md`: SQLite schema, precedence rules, overnight schedule math, and API contract.
   **Read it before touching data or resolver logic.**
 - `tests/test_resolver.py`: `pytest` unit tests for precedence, overrides, schedules, DST, and BGW HTML parsing.

@@ -5,5 +5,12 @@
   "display": "standalone",
   "background_color": "#0b1120",
   "theme_color": "#0b1120",
-  "description": "Flexible LAN device & group pause controller"
+  "description": "Flexible LAN device & group pause controller",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
 }

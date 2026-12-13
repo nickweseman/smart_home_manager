@@ -60,12 +60,35 @@ Open `http://127.0.0.1:8000` in your browser, mark your own phone(s) as **Protec
 
 When ready for live enforcement, set `SHM_ENFORCER=arp` in `.env` and run from an **Administrator** terminal (keep Windows IP forwarding disabled — the Windows default).
 
-### 5. Remote Access (Phase 2)
-Install [Tailscale](https://tailscale.com/) on the Windows PC and your iPhone, then expose the local app privately on your tailnet:
+### 5. Phase 2 — Always-On Windows Service & Remote Access (Tailscale)
+
+#### A. Run Automatically at Windows Startup (No Terminal Window)
+From an **Administrator** PowerShell in the project folder (stop any manual `uvicorn` window first):
 ```powershell
-tailscale serve 8000
+.\scripts\install_service.ps1 -StartNow
 ```
-Open the resulting `https://<pc-name>.<tailnet>.ts.net` URL in Safari on your iPhone and tap **Share → Add to Home Screen**.
+This registers a `SmartHomeManager` Scheduled Task running as `NT AUTHORITY\SYSTEM` at boot (with no 72-hour timeout and automatic restart on failure), writing logs to `smart_home_manager.log` (git-ignored).
+- Check logs: `Get-Content smart_home_manager.log -Tail 30 -Wait`
+- Remove service: `.\scripts\uninstall_service.ps1`
+- *(OneDrive tip: right-click the project folder in Explorer and choose **Always keep on this device** so `.venv` is never dehydrated.)*
+
+#### B. Private Remote Access via Tailscale (Zero Open Ports)
+1. Install [Tailscale](https://tailscale.com/download) on this Windows PC and on your iPhone, and sign into the same account on both.
+2. On the Windows PC, run once:
+   ```powershell
+   tailscale serve --bg 8000
+   ```
+   *(If prompted to enable HTTPS / Serve in your Tailscale Admin Console, click the link Tailscale prints to enable it once — after that, `--bg` persists automatically across reboots.)*
+3. Open the `https://<pc-name>.<your-tailnet>.ts.net` URL in Safari on your iPhone (works both on home Wi-Fi and cellular/5G) and tap **Share → Add to Home Screen**.
+
+#### C. Optional iOS Shortcuts / Siri
+Create an Apple Shortcut with a **Get Contents of URL** action (`Method: POST`) pointing to your Tailscale HTTPS URL:
+- Pause Kids: `POST https://<your-ts-url>/api/shortcuts/group/Kids/block`
+- Unpause Kids: `POST https://<your-ts-url>/api/shortcuts/group/Kids/clear`
+- Allow one device for 30 min: `POST https://<your-ts-url>/api/shortcuts/device/Switch/allow?minutes=30`
+- Panic release all: `POST https://<your-ts-url>/api/panic/release-all`
+
+*(If you set `SHM_API_TOKEN` in `.env`, add header `Authorization: Bearer <token>` or `?token=<token>`.)*
 
 ### 6. Run Tests
 ```powershell
