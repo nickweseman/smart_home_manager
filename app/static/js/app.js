@@ -109,6 +109,7 @@
   function renderGroups() {
     const container = document.getElementById("groups-list");
     const groups = state.data.groups || [];
+    const devMap = new Map((state.data.devices || []).map((d) => [d.id, d]));
     if (!groups.length) {
       container.innerHTML = `<div class="empty">No groups yet. Tap <b>+ Group</b> to create one.</div>`;
       return;
@@ -127,6 +128,20 @@
 
         const systemTag = g.is_system ? `<span class="badge badge-info">Built-in</span>` : "";
 
+        let memberTags = "";
+        if (!g.is_system && g.device_ids && g.device_ids.length) {
+          const memberDevs = g.device_ids
+            .map((id) => devMap.get(id))
+            .filter(Boolean)
+            .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+          memberTags = `<div class="card-tags">${memberDevs
+            .map(
+              (d) =>
+                `<span class="badge ${d.blocked ? "badge-danger" : "badge-muted"}">${esc(d.name)}</span>`
+            )
+            .join("")}</div>`;
+        }
+
         return `
           <div class="card ${isPaused ? "is-blocked" : ""}">
             <div class="card-top">
@@ -143,6 +158,7 @@
                 </div>
               </div>
             </div>
+            ${memberTags}
             <div class="card-actions">
               <button class="btn btn-sm btn-danger-soft" data-group-action="block" data-group-id="${g.id}" type="button">Pause…</button>
               ${
@@ -512,37 +528,109 @@
     }
   }
 
-  function openManageFavoritesModal() {
-    const devices = sortDevices(state.data.devices || []);
+  function mountDevicePicker(rootEl, allDevices, selectedIds, { selectedLabel, availableLabel }) {
+    let query = "";
+    let showNoIp = false;
 
-    const checks = devices.length
-      ? devices
-          .map(
-            (d) => `
-              <label class="check-item">
-                <input type="checkbox" value="${d.id}" ${d.favorite ? "checked" : ""} />
-                <span>${esc(d.name)} <span style="color:var(--muted);font-size:0.8rem;">(${esc(d.last_ip || "No IP")}${d.vendor ? " · " + esc(d.vendor) : ""})</span></span>
-              </label>
-            `
-          )
-          .join("")
-      : `<div class="card-meta">No devices discovered yet.</div>`;
+    rootEl.innerHTML = `
+      <div class="picker-section-title" data-role="sel-title"></div>
+      <div class="check-list check-list-selected" data-role="sel-list"></div>
+      <div class="picker-section-title" data-role="avail-title"></div>
+      <div class="picker-toolbar">
+        <input type="search" data-role="search" placeholder="Search name, vendor, IP…" autocomplete="off" />
+        <label class="picker-toggle">
+          <input type="checkbox" data-role="show-noip" />
+          <span>Show offline devices with No IP</span>
+        </label>
+      </div>
+      <div class="check-list" data-role="avail-list"></div>
+    `;
+
+    const selTitle = rootEl.querySelector('[data-role="sel-title"]');
+    const selList = rootEl.querySelector('[data-role="sel-list"]');
+    const availTitle = rootEl.querySelector('[data-role="avail-title"]');
+    const availList = rootEl.querySelector('[data-role="avail-list"]');
+    const searchInput = rootEl.querySelector('[data-role="search"]');
+    const noIpToggle = rootEl.querySelector('[data-role="show-noip"]');
+
+    const rowHtml = (d, checked) => `
+      <label class="check-item">
+        <input type="checkbox" value="${d.id}" ${checked ? "checked" : ""} />
+        <span>
+          ${esc(d.name)}
+          <span style="color:var(--muted);font-size:0.8rem;">
+            (${esc(d.last_ip || "No IP")}${d.vendor ? " · " + esc(d.vendor) : ""})
+          </span>
+        </span>
+      </label>
+    `;
+
+    const renderPicker = () => {
+      const sorted = sortDevices(allDevices);
+      const selected = sorted.filter((d) => selectedIds.has(d.id));
+      const q = query.trim().toLowerCase();
+      const available = sorted.filter((d) => {
+        if (selectedIds.has(d.id)) return false;
+        if (!showNoIp && !d.last_ip && !q) return false;
+        if (q) {
+          const hay = `${d.name} ${d.hostname || ""} ${d.vendor || ""} ${d.last_ip} ${d.mac}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      selTitle.textContent = `${selectedLabel} (${selected.length})`;
+      selList.innerHTML = selected.length
+        ? selected.map((d) => rowHtml(d, true)).join("")
+        : `<div class="card-meta">None selected yet. Check devices below to add them.</div>`;
+
+      availTitle.textContent = `${availableLabel} (${available.length})`;
+      availList.innerHTML = available.length
+        ? available.map((d) => rowHtml(d, false)).join("")
+        : `<div class="card-meta">No matching devices.${!showNoIp ? " Try checking 'Show offline devices with No IP'." : ""}</div>`;
+    };
+
+    rootEl.addEventListener("change", (e) => {
+      if (e.target === noIpToggle) {
+        showNoIp = noIpToggle.checked;
+        renderPicker();
+        return;
+      }
+      if (e.target.matches('input[type="checkbox"][value]')) {
+        const id = parseInt(e.target.value, 10);
+        if (e.target.checked) selectedIds.add(id);
+        else selectedIds.delete(id);
+        renderPicker();
+      }
+    });
+
+    searchInput.addEventListener("input", () => {
+      query = searchInput.value;
+      renderPicker();
+    });
+
+    renderPicker();
+  }
+
+  function openManageFavoritesModal() {
+    const devices = state.data.devices || [];
+    const selectedIds = new Set(devices.filter((d) => d.favorite).map((d) => d.id));
 
     openModal(
       "Favorite Devices (Groups Tab)",
       `
-        <div class="field">
-          <label>Pin devices on the Groups tab for quick individual pause/allow toggles</label>
-          <div class="check-list" id="fav-devices-list">${checks}</div>
-        </div>
+        <div class="field" id="fav-picker-root"></div>
         <button id="btn-save-favs" class="btn btn-primary" style="width:100%;" type="button">Save Favorites</button>
       `
     );
 
+    mountDevicePicker(document.getElementById("fav-picker-root"), devices, selectedIds, {
+      selectedLabel: "Pinned favorites",
+      availableLabel: "Add devices",
+    });
+
     document.getElementById("btn-save-favs").addEventListener("click", async () => {
-      const deviceIds = Array.from(
-        document.querySelectorAll("#fav-devices-list input[type=checkbox]:checked")
-      ).map((el) => parseInt(el.value, 10));
+      const deviceIds = Array.from(selectedIds);
       try {
         await api("/api/favorites", {
           method: "PUT",
@@ -561,33 +649,17 @@
     const existing = groupId
       ? (state.data.groups || []).find((g) => g.id === groupId)
       : null;
-    const devices = sortDevices((state.data.devices || []).filter((d) => !d.protected));
+    const devices = (state.data.devices || []).filter((d) => !d.protected);
     const selectedIds = new Set(existing ? existing.device_ids : []);
 
-    const devChecks = devices.length
-      ? devices
-          .map(
-            (d) => `
-              <label class="check-item">
-                <input type="checkbox" value="${d.id}" ${selectedIds.has(d.id) ? "checked" : ""} />
-                <span>${esc(d.name)} <span style="color:var(--muted);font-size:0.8rem;">(${esc(d.last_ip || "No IP")}${d.vendor ? " · " + esc(d.vendor) : ""})</span></span>
-              </label>
-            `
-          )
-          .join("")
-      : `<div class="card-meta">No non-protected devices discovered yet.</div>`;
-
     openModal(
-      existing ? `Edit Group: ${existing.name}` : "New Group",
+      existing ? `Members: ${existing.name}` : "New Group",
       `
         <div class="field">
           <label for="group-name-input">Group Name</label>
           <input id="group-name-input" type="text" placeholder="e.g. Kids, TVs, Game Consoles" value="${esc(existing ? existing.name : "")}" />
         </div>
-        <div class="field">
-          <label>Member Devices</label>
-          <div class="check-list" id="group-devices-list">${devChecks}</div>
-        </div>
+        <div class="field" id="group-picker-root"></div>
         <div style="display:flex;gap:8px;">
           <button id="btn-save-group" class="btn btn-primary" style="flex:1;" type="button">Save</button>
           ${existing ? `<button id="btn-delete-group" class="btn btn-danger-soft" type="button">Delete</button>` : ""}
@@ -595,15 +667,18 @@
       `
     );
 
+    mountDevicePicker(document.getElementById("group-picker-root"), devices, selectedIds, {
+      selectedLabel: "In this group",
+      availableLabel: "Add other devices",
+    });
+
     document.getElementById("btn-save-group").addEventListener("click", async () => {
       const name = document.getElementById("group-name-input").value.trim();
       if (!name) {
         showToast("Group name is required", true);
         return;
       }
-      const deviceIds = Array.from(
-        document.querySelectorAll("#group-devices-list input[type=checkbox]:checked")
-      ).map((el) => parseInt(el.value, 10));
+      const deviceIds = Array.from(selectedIds);
       try {
         if (existing) {
           await api(`/api/groups/${existing.id}`, {

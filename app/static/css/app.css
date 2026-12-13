@@ -400,6 +400,46 @@ select {
   height: 18px;
 }
 
+.picker-section-title {
+  font-size: 0.76rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 10px 0 6px;
+}
+
+.picker-section-title:first-child {
+  margin-top: 0;
+}
+
+.picker-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.picker-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.picker-toggle input {
+  width: 15px;
+  height: 15px;
+}
+
+.check-list-selected {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.06);
+  max-height: 180px;
+}
+
 .duration-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
