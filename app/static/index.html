@@ -31,6 +31,12 @@
         <button id="btn-new-group" class="btn btn-primary btn-sm" type="button">+ Group</button>
       </div>
       <div id="groups-list" class="card-list"></div>
+
+      <div class="section-header section-header-spaced">
+        <h2>Favorite Devices</h2>
+        <button id="btn-manage-favorites" class="btn btn-ghost btn-sm" type="button">Manage</button>
+      </div>
+      <div id="favorites-list" class="card-list"></div>
     </section>
 
     <section id="tab-devices" class="tab-panel">
@@ -42,7 +48,9 @@
         <input id="device-search" type="search" placeholder="Search name, IP, MAC…" autocomplete="off" />
       </div>
       <div id="device-filters" class="chip-row">
-        <button class="chip active" data-filter="all" type="button">All</button>
+        <button class="chip active" data-filter="with_ip" type="button">Active / With IP</button>
+        <button class="chip" data-filter="all" type="button">All</button>
+        <button class="chip" data-filter="favorites" type="button">★ Favorites</button>
         <button class="chip" data-filter="blocked" type="button">Paused</button>
         <button class="chip" data-filter="online" type="button">Online</button>
         <button class="chip" data-filter="unassigned" type="button">Unassigned</button>

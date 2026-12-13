@@ -13,11 +13,13 @@ groups—it receives a flat list of currently blocked `(mac, ip)` targets comput
 | `mac` | TEXT UNIQUE | Normalized lowercase `aa:bb:cc:dd:ee:ff` |
 | `name` | TEXT | User-editable friendly label |
 | `hostname` | TEXT | Last hostname reported by BGW320 `devices.ha` |
+| `vendor` | TEXT | Offline IEEE OUI manufacturer lookup (or `Private MAC` for randomized MACs) |
 | `last_ip` | TEXT | Last known LAN IPv4 address |
 | `connection_type` | TEXT | e.g., `Wi-Fi 5GHz`, `Ethernet` |
 | `active` | INTEGER | `1` if active on last discovery, else `0` |
 | `last_seen` | TEXT | ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) |
 | `protected` | INTEGER | `1` = never block (auto-set for gateway & host PC; set manually for admin phone) |
+| `favorite` | INTEGER | `1` = pin device on the Groups tab for quick individual pause/allow overrides |
 
 ### `groups` & `device_groups`
 - `groups(id, name UNIQUE, is_system)`: Many-to-many collections. A device can belong to **0, 1, or N** groups.

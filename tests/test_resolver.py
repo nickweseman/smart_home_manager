@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from app.discovery import parse_bgw320_devices_html, parse_os_arp_table
+from app.discovery import (
+    clean_connection_type,
+    is_generic_device_name,
+    is_randomized_mac,
+    parse_bgw320_devices_html,
+    parse_os_arp_table,
+    pick_friendly_name,
+)
 from app.resolver import (
     DeviceRecord,
     GroupRecord,
@@ -220,7 +227,7 @@ def test_parse_bgw320_vertical_and_horizontal_html():
     assert by_mac["aa:bb:cc:11:22:33"].hostname == "kids-ipad"
     assert by_mac["aa:bb:cc:11:22:33"].active is True
     assert by_mac["aa:bb:cc:44:55:66"].active is False
-    assert by_mac["aa:bb:cc:44:55:66"].connection_type == "1000Mbps fullduplex"
+    assert by_mac["aa:bb:cc:44:55:66"].connection_type == "Ethernet (1G)"
 
     horizontal_html = """
     <table>
@@ -250,3 +257,30 @@ Interface: 192.168.1.10 --- 0x6
         "10:20:30:40:50:60": "192.168.1.254",
         "aa:bb:cc:dd:ee:01": "192.168.1.82",
     }
+
+
+def test_vendor_and_friendly_name_helpers():
+    assert is_randomized_mac("02:11:22:33:44:55") is True
+    assert is_randomized_mac("00:11:22:33:44:55") is False
+
+    assert is_generic_device_name("Linux") is True
+    assert is_generic_device_name("unknown001122334455") is True
+    assert is_generic_device_name("deadbeef0123456789abcdef01234567") is True
+    assert is_generic_device_name("Living Room Console") is False
+
+    assert clean_connection_type("Wi-Fi 5 GHz Radio-2 Type: Home Name: ExampleSSID") == "Wi-Fi 5 GHz"
+    assert clean_connection_type("Wi-Fi 2.4 GHz Type: Home Name: ExampleSSID") == "Wi-Fi 2.4 GHz"
+    assert clean_connection_type("1000Mbps\tfullduplex") == "Ethernet (1G)"
+
+    assert (
+        pick_friendly_name("Linux", "Amazon", "00:11:22:33:aa:bb", "192.168.1.50", "192.168.1.254", False)
+        == "Amazon (AA:BB)"
+    )
+    assert (
+        pick_friendly_name("Living Room Console", "Nintendo", "00:11:22:33:cc:dd", "192.168.1.51", "192.168.1.254", False)
+        == "Living Room Console"
+    )
+    assert (
+        pick_friendly_name("unknown02112233eeff", "Private MAC", "02:11:22:33:ee:ff", "", "192.168.1.254", False)
+        == "Private Device (EE:FF)"
+    )

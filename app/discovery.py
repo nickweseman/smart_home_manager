@@ -17,6 +17,149 @@ logger = logging.getLogger("shm.discovery")
 
 MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+
+_VENDOR_ALIASES: tuple[tuple[str, str], ...] = (
+    ("amazon technologies", "Amazon"),
+    ("meta platforms", "Meta"),
+    ("nintendo", "Nintendo"),
+    ("nvidia", "NVIDIA"),
+    ("seiko epson", "Epson"),
+    ("google", "Google"),
+    ("intel corporate", "Intel"),
+    ("dell inc", "Dell"),
+    ("apple, inc", "Apple"),
+    ("apple inc", "Apple"),
+    ("samsung", "Samsung"),
+    ("sony", "Sony"),
+    ("microsoft", "Microsoft"),
+    ("roku", "Roku"),
+    ("sonos", "Sonos"),
+    ("tp-link", "TP-Link"),
+    ("wyze", "Wyze"),
+    ("espressif", "Espressif"),
+    ("humax", "HUMAX"),
+    ("murata", "Murata"),
+    ("lg electronics", "LG"),
+)
+
+_VENDOR_CACHE: dict[str, str] = {}
+
+
+def is_randomized_mac(mac: str) -> bool:
+    """Return True if the IEEE locally-administered bit (bit 1 of first octet) is set."""
+    norm = normalize_mac(mac)
+    parts = norm.split(":")
+    if len(parts) != 6:
+        return False
+    try:
+        return bool(int(parts[0], 16) & 0x02)
+    except ValueError:
+        return False
+
+
+def _shorten_vendor(raw: str) -> str:
+    cleaned = re.sub(r"\s+", " ", raw).strip()
+    low = cleaned.lower()
+    for needle, short in _VENDOR_ALIASES:
+        if needle in low:
+            return short
+    # Strip trailing corporate suffixes for readability
+    cleaned = re.sub(
+        r",?\s*\b(?:inc\.?|corp\.?|corporation|co\.?,?\s*ltd\.?|ltd\.?|llc|pte\.?\s*ltd\.?|technologies|technology|limited)\b\.?",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip(" ,.-")
+    return cleaned or raw.strip()
+
+
+def lookup_mac_vendor(mac: str) -> str:
+    """Offline OUI vendor lookup using Scapy's built-in manufacturer database."""
+    norm = normalize_mac(mac)
+    if not norm or len(norm.split(":")) != 6:
+        return ""
+    if norm in _VENDOR_CACHE:
+        return _VENDOR_CACHE[norm]
+
+    if is_randomized_mac(norm):
+        _VENDOR_CACHE[norm] = "Private MAC"
+        return "Private MAC"
+
+    vendor = ""
+    try:
+        from scapy.all import conf
+
+        raw = str(conf.manufdb._get_manuf(norm) or "")
+        if raw and normalize_mac(raw) != norm:
+            vendor = _shorten_vendor(raw)
+    except Exception:
+        vendor = ""
+
+    _VENDOR_CACHE[norm] = vendor
+    return vendor
+
+
+def clean_connection_type(raw: str) -> str:
+    """Shorten noisy BGW320 connection strings into crisp labels."""
+    text = re.sub(r"\s+", " ", raw or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if "5 ghz" in low:
+        return "Wi-Fi 5 GHz"
+    if "2.4 ghz" in low:
+        return "Wi-Fi 2.4 GHz"
+    if "6 ghz" in low:
+        return "Wi-Fi 6 GHz"
+    if "1000mbps" in low:
+        return "Ethernet (1G)"
+    if "100mbps" in low:
+        return "Ethernet (100M)"
+    if "2500mbps" in low or "5000mbps" in low:
+        return "Ethernet"
+    if low == "pending":
+        return "Pending"
+    # Strip trailing "Type: Home Name: <ssid>" if present
+    text = re.sub(r"\s+Type:\s*.*$", "", text, flags=re.IGNORECASE).strip()
+    return text
+
+
+def is_generic_device_name(name: str) -> bool:
+    """Return True if a hostname/name is unhelpful and should be enriched with vendor info."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in ("linux", "lwip0", "unknown", "none", "n/a", "localhost"):
+        return True
+    if low.startswith("unknown") or low.startswith("android-dhcp-") or low.startswith("device "):
+        return True
+    if HEX_HASH_RE.match(cleaned):
+        return True
+    return False
+
+
+def pick_friendly_name(
+    hostname: str,
+    vendor: str,
+    mac: str,
+    ip: str,
+    gateway_ip: str,
+    is_host: bool,
+) -> str:
+    if ip and ip == gateway_ip and not is_host:
+        return "AT&T Gateway"
+    if is_host and is_generic_device_name(hostname):
+        return "Host PC"
+    if hostname and not is_generic_device_name(hostname):
+        return hostname
+    suffix = mac[-5:].upper() if len(mac) >= 5 else mac.upper()
+    if vendor and vendor != "Private MAC":
+        return f"{vendor} ({suffix})"
+    if vendor == "Private MAC":
+        return f"Private Device ({suffix})"
+    return f"Device {suffix}"
 
 
 @dataclass
@@ -121,7 +264,7 @@ def _finalize_kv_record(kv: dict[str, str]) -> DiscoveredDevice | None:
             if v and v.lower() not in ("unknown", "none", "-", "n/a"):
                 hostname_val = v
         elif "connection" in k or "interface" in k:
-            conn_val = v
+            conn_val = clean_connection_type(v)
         elif "status" in k:
             low = v.lower()
             if low in ("off", "inactive", "disconnected", "down"):
@@ -288,46 +431,65 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
             if not mac:
                 continue
 
+            is_host = mac in host_macs or (bool(host_ip) and dev.ip == host_ip)
+            effective_ip = dev.ip
+            if is_host and effective_ip == cfg.gateway_ip:
+                effective_ip = host_ip
+
             is_auto_protected = (
-                dev.ip == cfg.gateway_ip
-                or mac in host_macs
-                or (bool(host_ip) and dev.ip == host_ip)
+                effective_ip == cfg.gateway_ip
+                or is_host
                 or mac in cfg.protected_macs
             )
 
+            vendor = lookup_mac_vendor(mac)
+            conn_label = clean_connection_type(dev.connection_type)
+            suggested_name = pick_friendly_name(
+                hostname=dev.hostname,
+                vendor=vendor,
+                mac=mac,
+                ip=effective_ip,
+                gateway_ip=cfg.gateway_ip,
+                is_host=is_host,
+            )
+
             existing = conn.execute(
-                "SELECT id, name, protected FROM devices WHERE mac = ?", (mac,)
+                "SELECT id, name, hostname, protected FROM devices WHERE mac = ?", (mac,)
             ).fetchone()
 
             if existing is None:
-                default_name = dev.hostname or (
-                    "AT&T Gateway"
-                    if dev.ip == cfg.gateway_ip
-                    else ("Host PC" if mac in host_macs else f"Device {mac[-5:].upper()}")
-                )
                 conn.execute(
                     """
-                    INSERT INTO devices (mac, name, hostname, last_ip, connection_type, active, last_seen, protected)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO devices (mac, name, hostname, vendor, last_ip, connection_type, active, last_seen, protected)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mac,
-                        default_name,
+                        suggested_name,
                         dev.hostname,
-                        dev.ip,
-                        dev.connection_type,
+                        vendor,
+                        effective_ip,
+                        conn_label,
                         1 if dev.active else 0,
                         now_iso,
                         1 if is_auto_protected else 0,
                     ),
                 )
             else:
-                # Never overwrite a user's custom name; never unprotect an auto-protected device
+                # Only upgrade name automatically if the current name is still generic/untouched
+                existing_name = str(existing["name"] or "")
+                new_name = (
+                    suggested_name
+                    if is_generic_device_name(existing_name) and not is_generic_device_name(suggested_name)
+                    else existing_name
+                )
                 new_protected = 1 if (existing["protected"] or is_auto_protected) else 0
                 conn.execute(
                     """
                     UPDATE devices
-                    SET hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+                    SET name = ?,
+                        hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+                        vendor = CASE WHEN ? != '' THEN ? ELSE vendor END,
                         last_ip = CASE WHEN ? != '' THEN ? ELSE last_ip END,
                         connection_type = CASE WHEN ? != '' THEN ? ELSE connection_type END,
                         active = ?,
@@ -336,12 +498,15 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
                     WHERE id = ?
                     """,
                     (
+                        new_name,
                         dev.hostname,
                         dev.hostname,
-                        dev.ip,
-                        dev.ip,
-                        dev.connection_type,
-                        dev.connection_type,
+                        vendor,
+                        vendor,
+                        effective_ip,
+                        effective_ip,
+                        conn_label,
+                        conn_label,
                         1 if dev.active else 0,
                         1 if dev.active else 0,
                         now_iso,

@@ -93,6 +93,26 @@ body {
   font-size: 1.05rem;
 }
 
+.section-header-spaced {
+  margin-top: 22px;
+}
+
+.star-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.2rem;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.star-btn.is-fav {
+  color: var(--warn);
+}
+
 .subheading {
   margin: 18px 0 10px;
   font-size: 0.9rem;

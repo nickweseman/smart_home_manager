@@ -38,12 +38,18 @@ class DeviceCreate(BaseModel):
     name: str = Field(default="", max_length=80)
     last_ip: str = Field(default="", max_length=45)
     protected: bool = False
+    favorite: bool = False
 
 
 class DeviceUpdate(BaseModel):
     name: str | None = Field(default=None, max_length=80)
     protected: bool | None = None
+    favorite: bool | None = None
     group_ids: list[int] | None = None
+
+
+class FavoritesUpdate(BaseModel):
+    device_ids: list[int] = Field(default_factory=list)
 
 
 class GroupCreate(BaseModel):
@@ -239,11 +245,13 @@ def create_app(
                     "mac": d.mac,
                     "name": d.name,
                     "hostname": raw["hostname"],
+                    "vendor": raw["vendor"],
                     "last_ip": d.last_ip,
                     "connection_type": raw["connection_type"],
                     "active": bool(raw["active"]),
                     "last_seen": raw["last_seen"],
                     "protected": d.protected,
+                    "favorite": bool(raw["favorite"]),
                     "group_ids": list(d.group_ids),
                     "unassigned": (len(d.group_ids) == 0 and not d.protected),
                     "blocked": st.blocked,
@@ -326,10 +334,17 @@ def create_app(
                 raise HTTPException(status_code=409, detail="Device with this MAC already exists")
             cur = conn.execute(
                 """
-                INSERT INTO devices (mac, name, hostname, last_ip, connection_type, active, last_seen, protected)
-                VALUES (?, ?, '', ?, 'Manual', 1, ?, ?)
+                INSERT INTO devices (mac, name, hostname, last_ip, connection_type, active, last_seen, protected, favorite)
+                VALUES (?, ?, '', ?, 'Manual', 1, ?, ?, ?)
                 """,
-                (mac, name, payload.last_ip.strip(), now_iso, 1 if payload.protected else 0),
+                (
+                    mac,
+                    name,
+                    payload.last_ip.strip(),
+                    now_iso,
+                    1 if payload.protected else 0,
+                    1 if payload.favorite else 0,
+                ),
             )
             dev_id = int(cur.lastrowid)
             log_audit(conn, "ui", "device_create", f"{name} ({mac})")
@@ -349,9 +364,14 @@ def create_app(
                 if payload.protected is not None
                 else int(row["protected"])
             )
+            new_favorite = (
+                (1 if payload.favorite else 0)
+                if payload.favorite is not None
+                else int(row["favorite"])
+            )
             conn.execute(
-                "UPDATE devices SET name = ?, protected = ? WHERE id = ?",
-                (new_name, new_protected, device_id),
+                "UPDATE devices SET name = ?, protected = ?, favorite = ? WHERE id = ?",
+                (new_name, new_protected, new_favorite, device_id),
             )
 
             if payload.group_ids is not None:
@@ -368,6 +388,27 @@ def create_app(
                         )
 
             log_audit(conn, "ui", "device_update", f"{new_name} (#{device_id})")
+        _reconcile_sync()
+        return {"ok": True}
+
+    @app.delete("/api/devices/{device_id}", dependencies=[Depends(require_auth)])
+    def delete_device(device_id: int) -> dict:
+        with db.connect() as conn:
+            row = conn.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Device not found")
+            if bool(row["protected"]):
+                raise HTTPException(
+                    status_code=400, detail="Cannot delete a protected device. Unprotect it first."
+                )
+            conn.execute(
+                "DELETE FROM rules WHERE target_type = 'device' AND target_id = ?", (device_id,)
+            )
+            conn.execute(
+                "DELETE FROM schedules WHERE target_type = 'device' AND target_id = ?", (device_id,)
+            )
+            conn.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+            log_audit(conn, "ui", "device_delete", f"{row['name']} ({row['mac']})")
         _reconcile_sync()
         return {"ok": True}
 
@@ -399,6 +440,20 @@ def create_app(
             deleted = _clear_manual_rules(conn, "device", device_id, "ui", label)
         _reconcile_sync()
         return {"ok": True, "cleared": deleted}
+
+    @app.put("/api/favorites", dependencies=[Depends(require_auth)])
+    def set_favorites(payload: FavoritesUpdate) -> dict:
+        fav_ids = sorted(set(payload.device_ids))
+        with db.connect() as conn:
+            conn.execute("UPDATE devices SET favorite = 0")
+            if fav_ids:
+                placeholders = ",".join("?" for _ in fav_ids)
+                conn.execute(
+                    f"UPDATE devices SET favorite = 1 WHERE id IN ({placeholders})",
+                    tuple(fav_ids),
+                )
+            log_audit(conn, "ui", "favorites_update", f"count={len(fav_ids)}")
+        return {"ok": True, "device_ids": fav_ids}
 
     @app.post("/api/groups", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
     def create_group(payload: GroupCreate) -> dict:

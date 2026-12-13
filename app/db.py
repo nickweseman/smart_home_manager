@@ -16,11 +16,13 @@ CREATE TABLE IF NOT EXISTS devices (
     mac TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL DEFAULT '',
     hostname TEXT NOT NULL DEFAULT '',
+    vendor TEXT NOT NULL DEFAULT '',
     last_ip TEXT NOT NULL DEFAULT '',
     connection_type TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 0,
     last_seen TEXT NOT NULL,
-    protected INTEGER NOT NULL DEFAULT 0
+    protected INTEGER NOT NULL DEFAULT 0,
+    favorite INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS groups (
@@ -126,6 +128,18 @@ class Database:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(SCHEMA_SQL)
+            # Idempotent migrations for existing databases
+            dev_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(devices)").fetchall()
+            }
+            if "favorite" not in dev_cols:
+                conn.execute(
+                    "ALTER TABLE devices ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0"
+                )
+            if "vendor" not in dev_cols:
+                conn.execute(
+                    "ALTER TABLE devices ADD COLUMN vendor TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 "INSERT OR IGNORE INTO groups (name, is_system) VALUES (?, 1)",
                 (SYSTEM_GROUP_EVERYONE,),

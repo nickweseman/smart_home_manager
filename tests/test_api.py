@@ -74,3 +74,62 @@ def test_optional_api_token_auth(tmp_path: Path):
         assert client.get("/api/state").status_code == 401
         assert client.get("/api/state", headers={"Authorization": "Bearer secret123"}).status_code == 200
         assert client.get("/api/state?token=secret123").status_code == 200
+
+
+def test_favorites_delete_and_legacy_db_migration(tmp_path: Path):
+    import sqlite3
+
+    # Create a legacy DB lacking `favorite` and `vendor` columns to test idempotent migration
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE devices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mac TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL DEFAULT '',
+            hostname TEXT NOT NULL DEFAULT '',
+            last_ip TEXT NOT NULL DEFAULT '',
+            connection_type TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 0,
+            last_seen TEXT NOT NULL,
+            protected INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO devices (mac, name, hostname, last_ip, active, last_seen, protected)
+        VALUES ('00:11:22:00:00:01', 'Switch', 'Switch', '192.168.1.74', 1, '2026-12-12T00:00:00Z', 0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    cfg = Settings(enforcer="noop", db_path=db_path)
+    app = create_app(cfg=cfg, start_background=False)
+    with TestClient(app) as client:
+        state = client.get("/api/state").json()
+        assert len(state["devices"]) == 1
+        sw = state["devices"][0]
+        assert sw["favorite"] is False
+        assert sw["vendor"] == ""
+
+        # Star Switch via PATCH, then bulk update via PUT /api/favorites
+        assert client.patch(f"/api/devices/{sw['id']}", json={"favorite": True}).status_code == 200
+        assert client.get("/api/state").json()["devices"][0]["favorite"] is True
+
+        d2 = client.post(
+            "/api/devices",
+            json={"mac": "00:11:22:00:00:02", "name": "Stale Ghost", "last_ip": ""},
+        ).json()["id"]
+        assert client.put("/api/favorites", json={"device_ids": [sw["id"]]}).status_code == 200
+        devs = {d["id"]: d for d in client.get("/api/state").json()["devices"]}
+        assert devs[sw["id"]]["favorite"] is True
+        assert devs[d2]["favorite"] is False
+
+        # Delete stale device succeeds; deleting protected fails
+        assert client.delete(f"/api/devices/{d2}").status_code == 200
+        assert len(client.get("/api/state").json()["devices"]) == 1
+
+        d_prot = client.post(
+            "/api/devices",
+            json={"mac": "00:11:22:00:00:03", "name": "Admin", "protected": True},
+        ).json()["id"]
+        assert client.delete(f"/api/devices/{d_prot}").status_code == 400

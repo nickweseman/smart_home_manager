@@ -4,7 +4,7 @@
   const state = {
     data: null,
     activeTab: "groups",
-    deviceFilter: "all",
+    deviceFilter: "with_ip",
     deviceSearch: "",
     modalOpen: false,
   };
@@ -87,6 +87,7 @@
     if (!state.data) return;
     renderHeader();
     renderGroups();
+    renderFavorites();
     renderDevices();
     renderSchedules();
     renderActivity();
@@ -166,89 +167,135 @@
       .join("");
   }
 
+  function renderDeviceCard(d, groupMap) {
+    const dotClass = d.blocked ? "dot-blocked" : d.active ? "dot-online" : "dot-offline";
+    const ends = formatEndsAt(d.ends_at);
+    const stateBadge = d.protected
+      ? `<span class="badge badge-info">Protected</span>`
+      : d.blocked
+      ? `<span class="badge badge-danger">Paused${ends ? " " + esc(ends) : ""}</span>`
+      : d.source === "device_manual"
+      ? `<span class="badge badge-ok">Allowed override${ends ? " " + esc(ends) : ""}</span>`
+      : `<span class="badge badge-muted">${d.active ? "Online" : "Offline"}</span>`;
+
+    const groupTags = d.group_ids
+      .map((gid) => `<span class="badge badge-muted">${esc(groupMap.get(gid) || "#" + gid)}</span>`)
+      .join("");
+    const unassignedTag = d.unassigned ? `<span class="badge badge-dry">Unassigned</span>` : "";
+
+    return `
+      <div class="card ${d.blocked ? "is-blocked" : ""}">
+        <div class="card-top">
+          <div>
+            <div class="card-title-row">
+              <span class="dot ${dotClass}"></span>
+              <span class="card-title">${esc(d.name)}</span>
+              ${stateBadge}
+            </div>
+            <div class="card-meta">
+              ${esc(d.last_ip || "No IP")} · ${esc(d.mac)}
+              ${d.vendor ? ` · ${esc(d.vendor)}` : ""}
+              ${d.connection_type ? ` · ${esc(d.connection_type)}` : ""}
+              ${d.blocked || d.has_manual_override ? `<br>${esc(d.reason)}` : ""}
+            </div>
+          </div>
+          <button
+            class="star-btn ${d.favorite ? "is-fav" : ""}"
+            data-device-fav="${d.id}"
+            data-fav="${d.favorite ? "1" : "0"}"
+            title="${d.favorite ? "Remove from Favorites" : "Add to Favorites (Groups tab)"}"
+            aria-label="${d.favorite ? "Remove from Favorites" : "Add to Favorites"}"
+            type="button"
+          >${d.favorite ? "★" : "☆"}</button>
+        </div>
+        ${
+          groupTags || unassignedTag
+            ? `<div class="card-tags">${groupTags}${unassignedTag}</div>`
+            : ""
+        }
+        <div class="card-actions">
+          ${
+            !d.protected && !d.blocked
+              ? `<button class="btn btn-sm btn-danger-soft" data-device-action="block" data-device-id="${d.id}" type="button">Pause…</button>`
+              : ""
+          }
+          ${
+            !d.protected && d.blocked
+              ? `<button class="btn btn-sm btn-success-soft" data-device-action="allow" data-device-id="${d.id}" type="button">Allow…</button>`
+              : ""
+          }
+          ${
+            !d.protected && d.blocked && d.source !== "device_manual"
+              ? `<button class="btn btn-sm btn-danger-soft" data-device-action="block" data-device-id="${d.id}" type="button">Pin Pause…</button>`
+              : ""
+          }
+          ${
+            d.has_manual_override
+              ? `<button class="btn btn-sm btn-ghost" data-device-action="clear" data-device-id="${d.id}" type="button">Clear Override</button>`
+              : ""
+          }
+          <button class="btn btn-sm btn-ghost" data-device-edit="${d.id}" type="button">Edit</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderFavorites() {
+    const container = document.getElementById("favorites-list");
+    const groupMap = new Map((state.data.groups || []).map((g) => [g.id, g.name]));
+    const favorites = (state.data.devices || [])
+      .filter((d) => d.favorite)
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+
+    if (!favorites.length) {
+      container.innerHTML = `<div class="empty">No favorite devices yet. Tap <b>Manage</b> above (or tap <b>☆</b> on any device) to pin devices here for quick individual pause &amp; allow overrides.</div>`;
+      return;
+    }
+
+    container.innerHTML = favorites.map((d) => renderDeviceCard(d, groupMap)).join("");
+  }
+
+  function sortDevices(list) {
+    return [...list].sort((a, b) => {
+      const rank = (d) =>
+        (d.blocked ? 0 : 16) +
+        (d.favorite ? 0 : 8) +
+        (d.active ? 0 : 4) +
+        (d.last_ip ? 0 : 2);
+      const diff = rank(a) - rank(b);
+      if (diff !== 0) return diff;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
+  }
+
   function renderDevices() {
     const container = document.getElementById("devices-list");
     const devices = state.data.devices || [];
     const groupMap = new Map((state.data.groups || []).map((g) => [g.id, g.name]));
     const q = state.deviceSearch.trim().toLowerCase();
 
-    const filtered = devices.filter((d) => {
-      if (state.deviceFilter === "blocked" && !d.blocked) return false;
-      if (state.deviceFilter === "online" && !d.active) return false;
-      if (state.deviceFilter === "unassigned" && !d.unassigned) return false;
-      if (state.deviceFilter === "protected" && !d.protected) return false;
-      if (q) {
-        const hay = `${d.name} ${d.hostname} ${d.last_ip} ${d.mac}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const filtered = sortDevices(
+      devices.filter((d) => {
+        if (state.deviceFilter === "with_ip" && !d.last_ip && !d.favorite && !d.blocked) return false;
+        if (state.deviceFilter === "favorites" && !d.favorite) return false;
+        if (state.deviceFilter === "blocked" && !d.blocked) return false;
+        if (state.deviceFilter === "online" && !d.active) return false;
+        if (state.deviceFilter === "unassigned" && !d.unassigned) return false;
+        if (state.deviceFilter === "protected" && !d.protected) return false;
+        if (q) {
+          const hay = `${d.name} ${d.hostname} ${d.vendor || ""} ${d.last_ip} ${d.mac}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+    );
 
     if (!filtered.length) {
-      container.innerHTML = `<div class="empty">No matching devices. Tap <b>Scan</b> or <b>+ Add</b>.</div>`;
+      container.innerHTML = `<div class="empty">No matching devices. Try <b>All</b> or tap <b>Scan</b>.</div>`;
       return;
     }
 
-    container.innerHTML = filtered
-      .map((d) => {
-        const dotClass = d.blocked ? "dot-blocked" : d.active ? "dot-online" : "dot-offline";
-        const ends = formatEndsAt(d.ends_at);
-        const stateBadge = d.protected
-          ? `<span class="badge badge-info">Protected</span>`
-          : d.blocked
-          ? `<span class="badge badge-danger">Paused${ends ? " " + esc(ends) : ""}</span>`
-          : d.source === "device_manual"
-          ? `<span class="badge badge-ok">Allowed override${ends ? " " + esc(ends) : ""}</span>`
-          : `<span class="badge badge-muted">${d.active ? "Online" : "Offline"}</span>`;
-
-        const groupTags = d.group_ids
-          .map((gid) => `<span class="badge badge-muted">${esc(groupMap.get(gid) || "#" + gid)}</span>`)
-          .join("");
-        const unassignedTag = d.unassigned ? `<span class="badge badge-dry">Unassigned</span>` : "";
-
-        return `
-          <div class="card ${d.blocked ? "is-blocked" : ""}">
-            <div class="card-top">
-              <div>
-                <div class="card-title-row">
-                  <span class="dot ${dotClass}"></span>
-                  <span class="card-title">${esc(d.name)}</span>
-                  ${stateBadge}
-                </div>
-                <div class="card-meta">
-                  ${esc(d.last_ip || "No IP")} · ${esc(d.mac)}
-                  ${d.connection_type ? ` · ${esc(d.connection_type)}` : ""}
-                  ${d.blocked || d.has_manual_override ? `<br>${esc(d.reason)}` : ""}
-                </div>
-              </div>
-            </div>
-            ${
-              groupTags || unassignedTag
-                ? `<div class="card-tags">${groupTags}${unassignedTag}</div>`
-                : ""
-            }
-            <div class="card-actions">
-              ${
-                !d.protected
-                  ? `<button class="btn btn-sm btn-danger-soft" data-device-action="block" data-device-id="${d.id}" type="button">Pause…</button>`
-                  : ""
-              }
-              ${
-                !d.protected && d.blocked
-                  ? `<button class="btn btn-sm btn-success-soft" data-device-action="allow" data-device-id="${d.id}" type="button">Allow…</button>`
-                  : ""
-              }
-              ${
-                d.has_manual_override
-                  ? `<button class="btn btn-sm btn-ghost" data-device-action="clear" data-device-id="${d.id}" type="button">Clear Override</button>`
-                  : ""
-              }
-              <button class="btn btn-sm btn-ghost" data-device-edit="${d.id}" type="button">Edit</button>
-            </div>
-          </div>
-        `;
-      })
-      .join("");
+    container.innerHTML = filtered.map((d) => renderDeviceCard(d, groupMap)).join("");
   }
 
   function renderSchedules() {
@@ -408,6 +455,12 @@
         </div>
         <div class="field">
           <label class="check-item">
+            <input id="edit-dev-favorite" type="checkbox" ${dev.favorite ? "checked" : ""} />
+            <span>★ Favorite (pin on Groups tab)</span>
+          </label>
+        </div>
+        <div class="field">
+          <label class="check-item">
             <input id="edit-dev-protected" type="checkbox" ${dev.protected ? "checked" : ""} />
             <span>Protected (never pause — use for your phone / PC)</span>
           </label>
@@ -416,12 +469,16 @@
           <label>Groups (select 0, 1, or many)</label>
           <div class="check-list" id="edit-dev-groups">${groupCheckboxes}</div>
         </div>
-        <button id="btn-save-dev" class="btn btn-primary" style="width:100%;" type="button">Save Changes</button>
+        <div style="display:flex;gap:8px;">
+          <button id="btn-save-dev" class="btn btn-primary" style="flex:1;" type="button">Save Changes</button>
+          ${!dev.protected ? `<button id="btn-delete-dev" class="btn btn-danger-soft" type="button">Delete</button>` : ""}
+        </div>
       `
     );
 
     document.getElementById("btn-save-dev").addEventListener("click", async () => {
       const name = document.getElementById("edit-dev-name").value.trim();
+      const fav = document.getElementById("edit-dev-favorite").checked;
       const prot = document.getElementById("edit-dev-protected").checked;
       const gids = Array.from(
         document.querySelectorAll("#edit-dev-groups input[type=checkbox]:checked")
@@ -429,10 +486,70 @@
       try {
         await api(`/api/devices/${deviceId}`, {
           method: "PATCH",
-          body: JSON.stringify({ name, protected: prot, group_ids: gids }),
+          body: JSON.stringify({ name, favorite: fav, protected: prot, group_ids: gids }),
         });
         closeModal();
         showToast("Device updated");
+        await loadState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    const delBtn = document.getElementById("btn-delete-dev");
+    if (delBtn) {
+      delBtn.addEventListener("click", async () => {
+        if (!confirm(`Delete "${dev.name}"? (If it reconnects later, Scan will re-discover it.)`)) return;
+        try {
+          await api(`/api/devices/${deviceId}`, { method: "DELETE" });
+          closeModal();
+          showToast(`Deleted ${dev.name}`);
+          await loadState();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+  }
+
+  function openManageFavoritesModal() {
+    const devices = sortDevices(state.data.devices || []);
+
+    const checks = devices.length
+      ? devices
+          .map(
+            (d) => `
+              <label class="check-item">
+                <input type="checkbox" value="${d.id}" ${d.favorite ? "checked" : ""} />
+                <span>${esc(d.name)} <span style="color:var(--muted);font-size:0.8rem;">(${esc(d.last_ip || "No IP")}${d.vendor ? " · " + esc(d.vendor) : ""})</span></span>
+              </label>
+            `
+          )
+          .join("")
+      : `<div class="card-meta">No devices discovered yet.</div>`;
+
+    openModal(
+      "Favorite Devices (Groups Tab)",
+      `
+        <div class="field">
+          <label>Pin devices on the Groups tab for quick individual pause/allow toggles</label>
+          <div class="check-list" id="fav-devices-list">${checks}</div>
+        </div>
+        <button id="btn-save-favs" class="btn btn-primary" style="width:100%;" type="button">Save Favorites</button>
+      `
+    );
+
+    document.getElementById("btn-save-favs").addEventListener("click", async () => {
+      const deviceIds = Array.from(
+        document.querySelectorAll("#fav-devices-list input[type=checkbox]:checked")
+      ).map((el) => parseInt(el.value, 10));
+      try {
+        await api("/api/favorites", {
+          method: "PUT",
+          body: JSON.stringify({ device_ids: deviceIds }),
+        });
+        closeModal();
+        showToast(`Saved ${deviceIds.length} favorite device${deviceIds.length === 1 ? "" : "s"}`);
         await loadState();
       } catch (err) {
         showToast(err.message, true);
@@ -444,7 +561,7 @@
     const existing = groupId
       ? (state.data.groups || []).find((g) => g.id === groupId)
       : null;
-    const devices = (state.data.devices || []).filter((d) => !d.protected);
+    const devices = sortDevices((state.data.devices || []).filter((d) => !d.protected));
     const selectedIds = new Set(existing ? existing.device_ids : []);
 
     const devChecks = devices.length
@@ -453,7 +570,7 @@
             (d) => `
               <label class="check-item">
                 <input type="checkbox" value="${d.id}" ${selectedIds.has(d.id) ? "checked" : ""} />
-                <span>${esc(d.name)} <span style="color:var(--muted);font-size:0.8rem;">(${esc(d.last_ip || d.mac)})</span></span>
+                <span>${esc(d.name)} <span style="color:var(--muted);font-size:0.8rem;">(${esc(d.last_ip || "No IP")}${d.vendor ? " · " + esc(d.vendor) : ""})</span></span>
               </label>
             `
           )
@@ -686,6 +803,7 @@
     });
 
     document.getElementById("btn-new-group").addEventListener("click", () => openGroupModal(null));
+    document.getElementById("btn-manage-favorites").addEventListener("click", openManageFavoritesModal);
     document.getElementById("btn-add-device").addEventListener("click", openAddDeviceModal);
     document.getElementById("btn-new-schedule").addEventListener("click", openNewScheduleModal);
 
@@ -730,7 +848,23 @@
       }
     });
 
-    document.getElementById("devices-list").addEventListener("click", async (e) => {
+    const handleDeviceCardClick = async (e) => {
+      const favBtn = e.target.closest("[data-device-fav]");
+      if (favBtn) {
+        const did = parseInt(favBtn.getAttribute("data-device-fav"), 10);
+        const currentlyFav = favBtn.getAttribute("data-fav") === "1";
+        try {
+          await api(`/api/devices/${did}`, {
+            method: "PATCH",
+            body: JSON.stringify({ favorite: !currentlyFav }),
+          });
+          showToast(currentlyFav ? "Removed from Favorites" : "Pinned to Groups tab");
+          await loadState();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+        return;
+      }
       const actionBtn = e.target.closest("[data-device-action]");
       if (actionBtn) {
         const did = parseInt(actionBtn.getAttribute("data-device-id"), 10);
@@ -754,7 +888,10 @@
       if (editBtn) {
         openDeviceEditModal(parseInt(editBtn.getAttribute("data-device-edit"), 10));
       }
-    });
+    };
+
+    document.getElementById("devices-list").addEventListener("click", handleDeviceCardClick);
+    document.getElementById("favorites-list").addEventListener("click", handleDeviceCardClick);
 
     document.getElementById("schedules-list").addEventListener("click", async (e) => {
       const toggleBtn = e.target.closest("[data-sched-toggle]");
