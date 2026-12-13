@@ -74,3 +74,32 @@ All `/api/*` responses include `Cache-Control: no-store, no-cache, must-revalida
 - `POST /api/shortcuts/group/{group_name}/{action}?minutes=30` — Name-based endpoint tailored for one-tap iOS Shortcuts / Siri (`action` = `block`, `allow`, or `clear`).
 - `POST /api/shortcuts/device/{device_name}/{action}?minutes=30` — Name-based shortcut endpoint for a single device.
 - `POST /api/panic/release-all` — Clears all active manual block rules (and disables active schedule blocks if `disable_schedules=true`) and immediately calls `enforcer.release_all()`.
+
+## Input Validation & Safety Invariants
+Enforced by the API (`app/main.py`) and re-checked in depth by the reconciler and enforcer.
+`tests/test_adversarial.py` covers each one.
+
+- **MAC (`POST /api/devices`):** Must normalize to six hex octets (`aa:bb:cc:dd:ee:ff`; `-` separators and
+  upper case accepted). Broadcast, multicast (I/G bit set, e.g. `ff:ff:...`, `01:00:5e:...`, `33:33:...`) and
+  `00:00:00:00:00:00` are rejected with `400` (`is_valid_unicast_mac` in `app/config.py`). `ArpEnforcer`
+  refuses them too, because a spoofed ARP reply to a broadcast MAC would poison every host on the LAN.
+- **IP (`last_ip`):** Blank or a valid dotted IPv4 address, otherwise `400`.
+- **Names:** Group and schedule names must not be blank after trimming (`400`). Group names are unique
+  case-insensitively, including against the built-in `Everyone` (`409`).
+- **Group membership:** Unknown device IDs in `POST`/`PATCH /api/groups` are silently ignored (no `500`).
+  System-group IDs in `PATCH /api/devices` `group_ids` are ignored.
+- **Schedules:** `start_local`/`end_local` must be ASCII 24-hour `HH:MM` (`00:00`–`23:59`). `tz` must be a
+  real IANA zone; blank, path-like, or unknown values return `400`. `days_mask` is `1..127`.
+- **Rule durations:** `1` minute to `30` days (`422` otherwise), same for shortcut `?minutes=`.
+- **Auth:** When `SHM_API_TOKEN` is set, every `/api/*` route except `/api/health` needs
+  `Authorization: Bearer <token>` or `?token=<token>` (constant-time compare).
+
+### Stale IP / DHCP reuse
+ARP blocking blackholes an **IP** at the gateway, so a blocked device's stale `last_ip` must never be
+enforced once another device holds that IP:
+1. **Discovery** clears `last_ip` from any other record when an *active* device reports that IP.
+2. **Reconciler** (`Reconciler._owns_ip`): if several devices share an IP, it only sends a target for the
+   sole *active* claimant. Otherwise it skips the target and logs a warning. The device still resolves as
+   `blocked` in `/api/state` but is not sent to the enforcer.
+3. **`ArpEnforcer.sync`** drops any IP claimed by more than one MAC.
+4. **Liveness probes** count a target as alive only if the ARP reply's MAC matches (never on IP alone).

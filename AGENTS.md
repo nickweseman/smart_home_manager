@@ -28,6 +28,10 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     UI updates and PWA Home Screen icon.
   - Hardened against Windows Npcap ARP loopback self-poisoning, offline unknown-unicast switch
     flooding, PowerShell 5.1 stderr termination, and iOS WebKit `/api/state` caching.
+- **Hardening pass (adversarial tests):** **DONE.** `tests/test_adversarial.py` (64 cases) plus fixes for
+  unsafe MACs, invalid IPs, stale-IP reuse, FK 500s on unknown group members, blank names, malformed tz,
+  and constant-time token compare. See "Input Validation & Safety Invariants" in `docs/data-model.md`.
+  **No phase is in progress;** the next session starts fresh and should ask the user what to do next.
 - **Fallback (no longer needed unless edge cases appear):** `app/enforcers/bgw_packetfilter.py`
   behind `BaseEnforcer` remains an option without touching the DB schema, resolver, API, or UI.
 
@@ -105,7 +109,9 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   device with `protected = 1` must NEVER be passed to an enforcer. Always preserve `POST /api/panic/release-all`.
 - **Frontend hygiene.** Plain HTML/CSS/JS with no build step. All user- or router-supplied text
   interpolated into HTML must pass through `esc()`.
-- **Testing.** Run `.\.venv\Scripts\pytest.exe` before calling work done. Add unit tests for any new
+- **Testing.** Run `.\.venv\Scripts\pytest.exe` before calling work done. Run it from the repo root
+  with no file arguments. To run a single file, use `.\.venv\Scripts\python.exe -m pytest tests/<file>.py`,
+  because `pytest.exe tests/<file>.py` fails with `No module named 'app'`. Add unit tests for any new
   resolver, parser, enforcer, or API logic.
 - **Git:** branch `master` (user prefers `master` over `main`), remote `origin` →
   https://github.com/nickweseman/smart_home_manager. Commit and push finished, tested work.
