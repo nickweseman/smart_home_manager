@@ -236,12 +236,12 @@ def test_parse_bgw320_vertical_and_horizontal_html():
     horizontal_html = """
     <table>
       <tr><th>MAC Address</th><th>IPv4 Address</th><th>Name</th><th>Status</th></tr>
-      <tr><td>11:22:33:44:55:66</td><td>192.168.1.77</td><td>switch</td><td>Active</td></tr>
+      <tr><td>00:22:33:44:55:66</td><td>192.168.1.77</td><td>switch</td><td>Active</td></tr>
     </table>
     """
     devs2 = parse_bgw320_devices_html(horizontal_html)
     assert len(devs2) == 1
-    assert devs2[0].mac == "11:22:33:44:55:66"
+    assert devs2[0].mac == "00:22:33:44:55:66"
     assert devs2[0].ip == "192.168.1.77"
     assert devs2[0].hostname == "switch"
 

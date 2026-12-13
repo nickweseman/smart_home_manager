@@ -287,6 +287,17 @@ def _finalize_kv_record(kv: dict[str, str]) -> DiscoveredDevice | None:
     )
 
 
+def _is_real_lan_mac(mac: str) -> bool:
+    """True for a unicast MAC that is not our own ARP enforcer blackhole MAC.
+
+    While a block is active, the BGW320's own ARP table (and so `devices.ha`) maps the
+    paused device's IP to BLACKHOLE_MAC. Recording that as a device would let it "claim"
+    the IP, wipe the real device's `last_ip`, and silently cancel the pause.
+    """
+    mac = normalize_mac(mac)
+    return bool(mac) and is_valid_unicast_mac(mac) and mac != BLACKHOLE_MAC
+
+
 def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
     """Parse the unauthenticated AT&T BGW320-500 /cgi-bin/devices.ha page.
 
@@ -358,7 +369,7 @@ def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
             if rec:
                 devices[rec.mac] = rec
 
-    return list(devices.values())
+    return [d for d in devices.values() if _is_real_lan_mac(d.mac)]
 
 
 def fetch_bgw320_devices(gateway_ip: str = "192.168.1.254", timeout: float = 10.0) -> list[DiscoveredDevice]:
@@ -517,6 +528,10 @@ def _merge_discovered_devices(
     live L2 ARP replies are authoritative for which devices are currently online and what
     IPv4 address they actually hold (fixing BGW320's stale/missing Ethernet entries).
     """
+    bgw_devices = [d for d in bgw_devices if _is_real_lan_mac(d.mac)]
+    arp_scan_devices = [d for d in arp_scan_devices if _is_real_lan_mac(d.mac)]
+    os_arp_devices = [d for d in os_arp_devices if _is_real_lan_mac(d.mac)]
+
     by_mac: dict[str, DiscoveredDevice] = {}
     for d in bgw_devices:
         by_mac[d.mac] = DiscoveredDevice(
@@ -582,6 +597,19 @@ def discover_lan_devices(
     return merged, source
 
 
+def _purge_blackhole_device_records(conn) -> None:
+    """Delete any device record created from our own BLACKHOLE_MAC by older builds."""
+    rows = conn.execute("SELECT id FROM devices WHERE lower(mac) = ?", (BLACKHOLE_MAC,)).fetchall()
+    for row in rows:
+        device_id = int(row["id"])
+        conn.execute("DELETE FROM rules WHERE target_type = 'device' AND target_id = ?", (device_id,))
+        conn.execute(
+            "DELETE FROM schedules WHERE target_type = 'device' AND target_id = ?", (device_id,)
+        )
+        conn.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+        logger.warning("Removed bogus device record for ARP blackhole MAC %s (#%d)", BLACKHOLE_MAC, device_id)
+
+
 def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
     """Upsert discovered LAN devices into SQLite and enforce gateway/host auto-protection."""
     if cfg.interface:
@@ -592,9 +620,12 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
     host_ip = get_local_host_ip(cfg.gateway_ip)
     now_iso = utc_now_iso()
 
-    discovered_macs = {d.mac for d in discovered}
+    discovered = [d for d in discovered if _is_real_lan_mac(d.mac)]
+    discovered_macs = {normalize_mac(d.mac) for d in discovered}
 
     with db.connect() as conn:
+        _purge_blackhole_device_records(conn)
+
         # Process inactive records before active ones so an active device's IP claim
         # always clears stale IPs from offline records even within the same scan batch.
         for dev in sorted(discovered, key=lambda d: 1 if d.active else 0):

@@ -520,3 +520,125 @@ def test_arp_sync_unblock_queues_restore_only_for_poisoned():
     enf.sync([t2])
     enf.sync([])  # never poisoned (offline) -> no restore frames (avoids flooding)
     assert enf._pending_restore == []
+
+
+# ---------------------------------------------------------------- blackhole MAC self-cancel
+
+
+def test_bgw_parser_drops_blackhole_mac():
+    from app.discovery import parse_bgw320_devices_html
+    from app.enforcers.arp import BLACKHOLE_MAC
+
+    html = f"""
+    <table>
+      <tr><th>MAC Address</th><td>{BLACKHOLE_MAC.upper()}</td></tr>
+      <tr><th>IPv4 Address / Name</th><td>192.168.1.91 / unknown</td></tr>
+      <tr><th>Status</th><td>on</td></tr>
+    </table>
+    <table>
+      <tr><th>MAC Address</th><td>aa:bb:cc:00:00:91</td></tr>
+      <tr><th>IPv4 Address / Name</th><td>192.168.1.91 / shield</td></tr>
+      <tr><th>Status</th><td>on</td></tr>
+    </table>
+    """
+    assert [d.mac for d in parse_bgw320_devices_html(html)] == ["aa:bb:cc:00:00:91"]
+
+
+def test_merge_drops_blackhole_and_non_unicast_from_every_source():
+    from app.discovery import DiscoveredDevice, _merge_discovered_devices
+    from app.enforcers.arp import BLACKHOLE_MAC
+
+    bad = [
+        DiscoveredDevice(BLACKHOLE_MAC, "192.168.1.91", active=True),
+        DiscoveredDevice("ff:ff:ff:ff:ff:ff", "192.168.1.92", active=True),
+    ]
+    merged = _merge_discovered_devices(bad, bad, bad)
+    assert merged == []
+
+
+def test_paused_device_keeps_its_ip_when_gateway_reports_blackhole_mac(tmp_path: Path, monkeypatch):
+    """Regression: a working ARP block made the BGW320 list the paused IP under BLACKHOLE_MAC,
+    discovery saved that as an active device, wiped the real device's IP, and the pause
+    cancelled itself within one discovery cycle."""
+    from app import discovery
+    from app.db import Database
+    from app.discovery import DiscoveredDevice
+    from app.enforcers.arp import BLACKHOLE_MAC
+
+    cfg = Settings(enforcer="noop", db_path=tmp_path / "bh.db", gateway_ip=GW)
+    db = Database(cfg.db_path)
+    db.init()
+    monkeypatch.setattr(discovery, "get_local_host_macs", lambda gw: frozenset({"00:00:00:aa:aa:aa"}))
+    monkeypatch.setattr(discovery, "get_local_host_ip", lambda gw: "192.168.1.10")
+    monkeypatch.setattr(discovery, "lookup_mac_vendor", lambda mac: "")
+
+    real = "aa:bb:cc:00:00:91"
+    scans = [
+        [DiscoveredDevice(real, "192.168.1.91", "shield", active=True)],
+        # Block is live: the router now maps the paused IP to our blackhole MAC.
+        [
+            DiscoveredDevice(real, "192.168.1.91", "shield", active=False),
+            DiscoveredDevice(BLACKHOLE_MAC, "192.168.1.91", "", "Ethernet", active=True),
+        ],
+    ]
+    for scan in scans:
+        monkeypatch.setattr(discovery, "discover_lan_devices", lambda gw, s=scan: (s, "bgw320"))
+        discovery.sync_discovered_devices(db, cfg)
+
+    with db.connect() as conn:
+        rows = {r["mac"]: r for r in conn.execute("SELECT mac, last_ip FROM devices")}
+    assert BLACKHOLE_MAC not in rows
+    assert rows[real]["last_ip"] == "192.168.1.91"
+
+
+def test_sync_purges_existing_blackhole_device_record(tmp_path: Path, monkeypatch):
+    from app import discovery
+    from app.db import Database
+    from app.enforcers.arp import BLACKHOLE_MAC
+
+    cfg = Settings(enforcer="noop", db_path=tmp_path / "purge.db", gateway_ip=GW)
+    db = Database(cfg.db_path)
+    db.init()
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO devices (mac, name, last_ip, active, last_seen) VALUES (?, 'Private Device (00:01)', '192.168.1.91', 1, '2026-01-01T00:00:00Z')",
+            (BLACKHOLE_MAC,),
+        )
+        dev_id = conn.execute("SELECT id FROM devices WHERE mac = ?", (BLACKHOLE_MAC,)).fetchone()["id"]
+        conn.execute("INSERT INTO device_groups (device_id, group_id) VALUES (?, 1)", (dev_id,))
+    monkeypatch.setattr(discovery, "get_local_host_macs", lambda gw: frozenset({"00:00:00:aa:aa:aa"}))
+    monkeypatch.setattr(discovery, "get_local_host_ip", lambda gw: "192.168.1.10")
+    monkeypatch.setattr(discovery, "discover_lan_devices", lambda gw: ([], "bgw320"))
+    discovery.sync_discovered_devices(db, cfg)
+
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM devices WHERE mac = ?", (BLACKHOLE_MAC,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM device_groups WHERE device_id = ?", (dev_id,)).fetchone()[0] == 0
+
+
+def test_sniffer_logs_when_target_comes_online(caplog):
+    import logging
+
+    enf = _arp_enf()
+    enf._poison_target = lambda t: None
+    target = BlockedTarget(1, "aa:bb:cc:00:00:91", "192.168.1.91", "shield")
+    enf._targets[target.mac] = target
+
+    class FakeArp:
+        op = 1
+        hwsrc = "aa:bb:cc:00:00:91"
+        pdst = GW
+
+    class FakePkt:
+        def haslayer(self, layer):
+            return True
+
+        def __getitem__(self, layer):
+            return FakeArp()
+
+    enf._import_scapy = lambda: {"ARP": object}
+    with caplog.at_level(logging.INFO, logger="shm.enforcer.arp"):
+        enf._handle_sniffed_arp(FakePkt())
+        enf._handle_sniffed_arp(FakePkt())
+    hits = [r for r in caplog.records if "(sniffed)" in r.getMessage()]
+    assert len(hits) == 1

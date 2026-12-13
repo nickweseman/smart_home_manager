@@ -100,6 +100,12 @@ The work goes in phases; do one phase at a time and stop for the user's check.
    match on MAC (never on IP alone). Broadcast/multicast/null MACs are rejected at the API and in
    `_is_self_or_gateway` (a spoofed reply to `ff:ff:ff:ff:ff:ff` would take down the whole LAN).
 
+6. **Never record `BLACKHOLE_MAC` as a device (`app/discovery.py`):** while a block works, the BGW320's
+   own `devices.ha` lists the paused IP under `02:53:48:4d:00:01`. If discovery saves that, the fake
+   device "claims" the IP, the stale-IP rule wipes the real device's `last_ip`, and the pause silently
+   cancels itself within one discovery cycle. `_is_real_lan_mac` filters every discovery source and
+   `_purge_blackhole_device_records` deletes any such record.
+
 ## Working rules
 - Ask before deviating from what the user asked for in the current phase.
 - **Public repo safety.** Remote `origin` → https://github.com/nickweseman/smart_home_manager (PUBLIC repo).

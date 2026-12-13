@@ -428,11 +428,14 @@ class ArpEnforcer(BaseEnforcer):
 
         target: BlockedTarget | None = None
         mark_alive = False
+        newly_alive = False
         with self._lock:
             if src_mac in self._targets:
                 target = self._targets[src_mac]
                 mark_alive = True
-                self._alive_until[src_mac] = time.monotonic() + ALIVE_TTL_SECONDS
+                now = time.monotonic()
+                newly_alive = now >= self._alive_until.get(src_mac, 0.0)
+                self._alive_until[src_mac] = now + ALIVE_TTL_SECONDS
             elif op == 1 and src_mac == self.gateway_mac:
                 for candidate in self._targets.values():
                     if candidate.ip == pdst and time.monotonic() < self._alive_until.get(
@@ -440,6 +443,14 @@ class ArpEnforcer(BaseEnforcer):
                     ):
                         target = candidate
                         break
+
+        if target is not None and mark_alive and newly_alive:
+            logger.info(
+                "ARP target online (sniffed) — actively pausing %s (%s / %s)",
+                target.name,
+                target.mac,
+                target.ip,
+            )
 
         if target is not None and (mark_alive or op == 1):
             try:
