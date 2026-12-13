@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from app.config import Settings, normalize_mac
 from app.db import Database, utc_now_iso
-from app.discovery import get_local_host_ip, get_local_host_mac, sync_discovered_devices
+from app.discovery import get_local_host_ip, get_local_host_macs, sync_discovered_devices
 from app.enforcers.base import BaseEnforcer, BlockedTarget
 from app.resolver import ResolvedState, load_snapshot_from_db, resolve_all_devices
 
@@ -26,7 +26,7 @@ class Reconciler:
         self._last_reconcile_at: str = ""
         self._last_discovery_at: str = ""
         self._last_discovery_source: str = ""
-        self._host_mac = normalize_mac(get_local_host_mac())
+        self._host_macs = get_local_host_macs(cfg.gateway_ip)
         self._host_ip = get_local_host_ip(cfg.gateway_ip)
 
     def start(self) -> None:
@@ -55,7 +55,7 @@ class Reconciler:
             return True
         if ip and ip in (self.cfg.gateway_ip, self._host_ip):
             return True
-        if norm and (norm == self._host_mac or norm in self.cfg.protected_macs):
+        if norm and (norm in self._host_macs or norm in self.cfg.protected_macs):
             return True
         return False
 

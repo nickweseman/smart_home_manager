@@ -33,6 +33,43 @@ def get_local_host_mac() -> str:
     return ":".join(f"{(node >> ele) & 0xFF:02x}" for ele in range(40, -1, -8))
 
 
+def get_local_host_macs(gateway_ip: str = "192.168.1.254") -> frozenset[str]:
+    """Return all MAC addresses belonging to this host PC (Ethernet, Wi-Fi, etc.)."""
+    macs: set[str] = set()
+    primary = normalize_mac(get_local_host_mac())
+    if primary:
+        macs.add(primary)
+
+    # Best-effort: query Windows `getmac` so every local NIC is auto-protected
+    try:
+        proc = subprocess.run(
+            ["getmac", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        for match in MAC_RE.findall(proc.stdout):
+            norm = normalize_mac(match)
+            if norm and norm != "00:00:00:00:00:00":
+                macs.add(norm)
+    except OSError:
+        pass
+
+    # Best-effort: query Scapy's active route interface MAC
+    try:
+        from scapy.all import conf, get_if_hwaddr
+
+        iface = str(conf.route.route(gateway_ip)[0] or conf.iface)
+        iface_mac = normalize_mac(str(get_if_hwaddr(iface) or ""))
+        if iface_mac and iface_mac != "00:00:00:00:00:00":
+            macs.add(iface_mac)
+    except Exception:
+        pass
+
+    return frozenset(macs)
+
+
 def get_local_host_ip(gateway_ip: str = "192.168.1.254") -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -69,7 +106,7 @@ def _finalize_kv_record(kv: dict[str, str]) -> DiscoveredDevice | None:
 
     for key, val in kv.items():
         k = key.lower().strip()
-        v = val.strip()
+        v = re.sub(r"\s+", " ", val).strip()
         if "mac" in k:
             m = MAC_RE.search(v)
             if m:
@@ -239,7 +276,7 @@ def discover_lan_devices(gateway_ip: str = "192.168.1.254") -> tuple[list[Discov
 def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
     """Upsert discovered LAN devices into SQLite and enforce gateway/host auto-protection."""
     discovered, source = discover_lan_devices(cfg.gateway_ip)
-    host_mac = normalize_mac(get_local_host_mac())
+    host_macs = get_local_host_macs(cfg.gateway_ip)
     host_ip = get_local_host_ip(cfg.gateway_ip)
     now_iso = utc_now_iso()
 
@@ -253,7 +290,7 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
 
             is_auto_protected = (
                 dev.ip == cfg.gateway_ip
-                or mac == host_mac
+                or mac in host_macs
                 or (bool(host_ip) and dev.ip == host_ip)
                 or mac in cfg.protected_macs
             )
@@ -266,7 +303,7 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
                 default_name = dev.hostname or (
                     "AT&T Gateway"
                     if dev.ip == cfg.gateway_ip
-                    else ("Host PC" if mac == host_mac else f"Device {mac[-5:].upper()}")
+                    else ("Host PC" if mac in host_macs else f"Device {mac[-5:].upper()}")
                 )
                 conn.execute(
                     """

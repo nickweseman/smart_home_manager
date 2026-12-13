@@ -209,7 +209,7 @@ def test_parse_bgw320_vertical_and_horizontal_html():
         <tr><th>MAC Address</th><td>aa-bb-cc-44-55-66</td></tr>
         <tr><th>IPv4 Address / Name</th><td>192.168.1.90 / living-tv</td></tr>
         <tr><th>Status</th><td>off</td></tr>
-        <tr><th>Connection Type</th><td>Ethernet</td></tr>
+        <tr><th>Connection Type</th><td>1000Mbps	fullduplex</td></tr>
       </table>
     </body></html>
     """
@@ -220,7 +220,7 @@ def test_parse_bgw320_vertical_and_horizontal_html():
     assert by_mac["aa:bb:cc:11:22:33"].hostname == "kids-ipad"
     assert by_mac["aa:bb:cc:11:22:33"].active is True
     assert by_mac["aa:bb:cc:44:55:66"].active is False
-    assert by_mac["aa:bb:cc:44:55:66"].connection_type == "Ethernet"
+    assert by_mac["aa:bb:cc:44:55:66"].connection_type == "1000Mbps fullduplex"
 
     horizontal_html = """
     <table>

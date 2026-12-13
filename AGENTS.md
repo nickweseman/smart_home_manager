@@ -10,20 +10,19 @@ pluggable `BaseEnforcer` backend (starting with ARP blackholing via Npcap + Scap
 The work goes in phases; do one phase at a time and stop for the user's check.
 
 ## Status
-- **Phase 0 (project scaffold & ARP feasibility verification):** scaffolded; waiting on user's live
-  LAN verification on the always-on Windows PC:
-  1. Disable IPv6 on BGW320-500 (`Home Network → IPv6`).
-  2. Run `python scripts/discover_bgw.py` to confirm read-only `devices.ha` parsing.
-  3. Run `python scripts/test_arp_block.py --ip <device_ip> --mac <device_mac>` against one Wi-Fi
-     device (e.g., an iPad/iPhone streaming YouTube) to confirm cutoff within a few seconds and clean
-     recovery on `Ctrl+C`.
-- **Phase 1 (core webapp, SQLite, reconciler, ARP enforcer, mobile PWA):** initial implementation
-  scaffolded alongside Phase 0 so the user can test dry-run (`SHM_ENFORCER=noop`) and switch to live
-  (`SHM_ENFORCER=arp`) once Phase 0 passes.
+- **Phase 0 (project scaffold & ARP feasibility verification):** **DONE & VERIFIED.**
+  1. IPv6 disabled on BGW320-500 (`http://192.168.1.254/cgi-bin/ip6lan.ha`).
+  2. Read-only `scripts/discover_bgw.py` verified against live BGW320 `devices.ha`.
+  3. Live `scripts/test_arp_block.py` verified from wired Ethernet PC against a Wi-Fi laptop behind
+     the BGW320 + AP-mode mesh: streaming stopped cleanly once buffer drained and recovered nearly
+     immediately on `Ctrl+C`.
+- **Phase 1 (core webapp, SQLite, reconciler, ARP enforcer, mobile PWA):** **IN PROGRESS** —
+  implemented and unit-tested (`pytest`); ready for local dry-run (`SHM_ENFORCER=noop`) and live
+  LAN (`SHM_ENFORCER=arp`) testing in the browser and on iPhone over home Wi-Fi.
 - **Phase 2 (remote access & Windows service):** Tailscale (`tailscale serve 8000`), iOS Home Screen
-  PWA + iOS Shortcuts, and Windows Startup service (NSSM / Task Scheduler) — not configured yet.
-- **Fallback (only if Phase 0 ARP test fails on BGW320 Wi-Fi):** implement `app/enforcers/bgw_packetfilter.py`
-  behind `BaseEnforcer` without touching the DB schema, resolver, API, or UI.
+  PWA + iOS Shortcuts, and Windows Startup service (NSSM / Task Scheduler) — not started yet.
+- **Fallback (no longer needed unless edge cases appear):** `app/enforcers/bgw_packetfilter.py`
+  behind `BaseEnforcer` remains an option without touching the DB schema, resolver, API, or UI.
 
 ## Layout
 - `app/main.py`: FastAPI REST API, lifespan startup/shutdown, iOS Shortcuts endpoints, static PWA mount.
