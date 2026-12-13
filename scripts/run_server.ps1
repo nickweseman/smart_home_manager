@@ -20,7 +20,33 @@ if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 5MB)) {
     Move-Item -Force $LogFile $PrevLogFile
 }
 
-$Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-Add-Content -Path $LogFile -Value "=== Starting Smart Home Manager at $Timestamp (host=$BindHost port=$Port) ==="
+function Write-Log([string]$Message) {
+    $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    Add-Content -Path $LogFile -Value "[$ts] $Message"
+}
 
+# Stop any existing Smart Home Manager uvicorn/python processes (including orphaned child processes)
+$existingProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessId -ne $PID -and
+    $_.CommandLine -and
+    ($_.CommandLine -like "*app.main:app*") -and
+    ($_.Name -match "^(python|uvicorn)(\.exe)?$")
+}
+
+foreach ($proc in $existingProcs) {
+    Write-Log "Stopping previous Smart Home Manager process (PID $($proc.ProcessId))..."
+    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+}
+
+# Wait briefly for port to be released before starting the new instance
+if ($existingProcs) {
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+        $listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if (-not $listening) { break }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+Write-Log "=== Starting Smart Home Manager (host=$BindHost port=$Port) ==="
 & $PythonExe -m uvicorn app.main:app --host $BindHost --port $Port *>> $LogFile
