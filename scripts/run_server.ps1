@@ -25,12 +25,13 @@ function Write-Log([string]$Message) {
     Add-Content -Path $LogFile -Value "[$ts] $Message"
 }
 
-# Stop any existing Smart Home Manager uvicorn/python processes (including orphaned child processes)
+# Stop any existing Smart Home Manager server or wrapper processes (makes Task Scheduler reruns clean)
 $existingProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.ProcessId -ne $PID -and
-    $_.CommandLine -and
-    ($_.CommandLine -like "*app.main:app*") -and
-    ($_.Name -match "^(python|uvicorn)(\.exe)?$")
+    $_.CommandLine -and (
+        (($_.CommandLine -like "*app.main:app*") -and ($_.Name -match "^(python|uvicorn)(\.exe)?$")) -or
+        (($_.CommandLine -like "*run_server.ps1*") -and ($_.Name -match "^(powershell|pwsh)(\.exe)?$"))
+    )
 }
 
 foreach ($proc in $existingProcs) {
