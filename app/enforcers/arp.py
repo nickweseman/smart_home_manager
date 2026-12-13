@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -85,6 +86,7 @@ class ArpEnforcer(BaseEnforcer):
         self.host_ip: str = ""
         self.host_mac: str = ""
         self._resolved_iface: str = ""
+        self._pinned_if_index: int | None = None
         self._last_error: str = ""
         self._scapy: dict | None = None
 
@@ -141,6 +143,7 @@ class ArpEnforcer(BaseEnforcer):
             )
 
         self.gateway_mac = gw_mac
+        self._pin_gateway_arp()
         logger.info(
             "ArpEnforcer initialized: iface=%s host=%s (%s) gateway=%s (%s) blackhole=%s",
             self._resolved_iface,
@@ -149,6 +152,103 @@ class ArpEnforcer(BaseEnforcer):
             self.gateway_ip,
             self.gateway_mac,
             BLACKHOLE_MAC,
+        )
+
+    def _get_windows_if_index(self) -> int | None:
+        if os.name != "nt":
+            return None
+        try:
+            sc = self._import_scapy()
+            conf = sc["conf"]
+            for dev in conf.ifaces.values():
+                if (
+                    getattr(dev, "network_name", "") == self._resolved_iface
+                    or getattr(dev, "name", "") == self._resolved_iface
+                    or (self.host_ip and getattr(dev, "ip", "") == self.host_ip)
+                ):
+                    idx = getattr(dev, "index", None)
+                    if idx is not None:
+                        return int(idx)
+        except Exception:
+            pass
+        return None
+
+    def _pin_gateway_arp(self) -> None:
+        """Pin the real gateway MAC as a static (active-store) Windows ARP neighbor.
+
+        Npcap-injected spoofed ARP frames loop back into the local Windows TCP/IP stack;
+        without pinning the gateway entry as Permanent, Windows overwrites its own
+        gateway ARP entry and cuts off the Host PC's internet and Tailscale tunnel.
+        """
+        if os.name != "nt" or not self.gateway_ip or not self.gateway_mac:
+            return
+        mac_dashes = self.gateway_mac.replace(":", "-")
+        idx = self._get_windows_if_index()
+        self._pinned_if_index = idx
+        if idx is not None:
+            for verb in ("set", "add"):
+                res = subprocess.run(
+                    [
+                        "netsh",
+                        "interface",
+                        "ipv4",
+                        verb,
+                        "neighbors",
+                        str(idx),
+                        self.gateway_ip,
+                        mac_dashes,
+                        "store=active",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    logger.info(
+                        "Pinned static host ARP entry: %s -> %s (ifIndex=%s, store=active)",
+                        self.gateway_ip,
+                        self.gateway_mac,
+                        idx,
+                    )
+                    return
+
+        cmd = ["arp", "-s", self.gateway_ip, mac_dashes]
+        if self.host_ip:
+            cmd.append(self.host_ip)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        if res.returncode == 0:
+            logger.info(
+                "Pinned static host ARP entry via arp -s: %s -> %s",
+                self.gateway_ip,
+                self.gateway_mac,
+            )
+        else:
+            logger.warning(
+                "Could not pin static host ARP entry for gateway %s: %s %s",
+                self.gateway_ip,
+                res.stdout.strip(),
+                res.stderr.strip(),
+            )
+
+    def _unpin_gateway_arp(self) -> None:
+        if os.name != "nt" or not self.gateway_ip or self._pinned_if_index is None:
+            return
+        subprocess.run(
+            [
+                "netsh",
+                "interface",
+                "ipv4",
+                "delete",
+                "neighbors",
+                str(self._pinned_if_index),
+                self.gateway_ip,
+                "store=active",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         )
 
     def _is_self_or_gateway(self, target: BlockedTarget) -> bool:
@@ -379,6 +479,7 @@ class ArpEnforcer(BaseEnforcer):
             self._poison_thread.join(timeout=3)
         if self._sniff_thread and self._sniff_thread.is_alive():
             self._sniff_thread.join(timeout=3)
+        self._unpin_gateway_arp()
         logger.info("ArpEnforcer stopped.")
 
     def sync(self, targets: list[BlockedTarget]) -> None:
