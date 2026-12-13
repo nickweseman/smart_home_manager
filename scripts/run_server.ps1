@@ -11,43 +11,58 @@ $PythonExe = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 $LogFile = Join-Path $ProjectRoot "smart_home_manager.log"
 $PrevLogFile = Join-Path $ProjectRoot "smart_home_manager.prev.log"
 
-if (-not (Test-Path $PythonExe)) {
-    throw "Virtual environment Python not found at $PythonExe"
-}
-
-# Rotate log if > 5 MB
-if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 5MB)) {
-    Move-Item -Force $LogFile $PrevLogFile
-}
-
 function Write-Log([string]$Message) {
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     Add-Content -Path $LogFile -Value "[$ts] $Message"
 }
 
-# Stop any existing Smart Home Manager server or wrapper processes (makes Task Scheduler reruns clean)
-$existingProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.ProcessId -ne $PID -and
-    $_.CommandLine -and (
-        (($_.CommandLine -like "*app.main:app*") -and ($_.Name -match "^(python|uvicorn)(\.exe)?$")) -or
-        (($_.CommandLine -like "*run_server.ps1*") -and ($_.Name -match "^(powershell|pwsh)(\.exe)?$"))
-    )
-}
-
-foreach ($proc in $existingProcs) {
-    Write-Log "Stopping previous Smart Home Manager process (PID $($proc.ProcessId))..."
-    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-}
-
-# Wait briefly for port to be released before starting the new instance
-if ($existingProcs) {
-    $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $deadline) {
-        $listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-        if (-not $listening) { break }
-        Start-Sleep -Milliseconds 250
+try {
+    if (-not (Test-Path $PythonExe)) {
+        throw "Virtual environment Python not found at $PythonExe"
     }
-}
 
-Write-Log "=== Starting Smart Home Manager (host=$BindHost port=$Port) ==="
-& $PythonExe -m uvicorn app.main:app --host $BindHost --port $Port *>> $LogFile
+    # Rotate log if > 5 MB
+    if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 5MB)) {
+        Move-Item -Force $LogFile $PrevLogFile
+    }
+
+    # Stop any existing Smart Home Manager server or wrapper processes (makes Task Scheduler reruns clean)
+    $existingProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessId -ne $PID -and
+        $_.CommandLine -and (
+            (($_.CommandLine -like "*app.main:app*") -and ($_.Name -match "^(python|uvicorn)(\.exe)?$")) -or
+            (($_.CommandLine -like "*run_server.ps1*") -and ($_.Name -match "^(powershell|pwsh)(\.exe)?$"))
+        )
+    }
+
+    foreach ($proc in $existingProcs) {
+        Write-Log "Stopping previous Smart Home Manager process (PID $($proc.ProcessId))..."
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+
+    # Wait briefly for port to be released before starting the new instance
+    if ($existingProcs) {
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline) {
+            $listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+            if (-not $listening) { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+
+    Write-Log "=== Starting Smart Home Manager (host=$BindHost port=$Port) ==="
+
+    # PowerShell 5.1 turns native stderr (where uvicorn writes INFO logs) into a terminating error
+    # if ErrorActionPreference is "Stop". Switch to "Continue" and stream unbuffered lines cleanly.
+    $env:PYTHONUNBUFFERED = "1"
+    $ErrorActionPreference = "Continue"
+    & $PythonExe -u -m uvicorn app.main:app --host $BindHost --port $Port 2>&1 | ForEach-Object {
+        Add-Content -Path $LogFile -Value "$_"
+    }
+    $exitCode = $LASTEXITCODE
+    Write-Log "=== Smart Home Manager exited (code=$exitCode) ==="
+    exit $exitCode
+} catch {
+    Write-Log "FATAL: $_"
+    throw
+}
