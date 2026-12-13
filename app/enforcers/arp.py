@@ -65,7 +65,7 @@ class ArpEnforcer(BaseEnforcer):
         self,
         gateway_ip: str,
         interface: str = "",
-        interval: float = 1.5,
+        interval: float = 0.5,
     ) -> None:
         self.gateway_ip = gateway_ip
         self.interface = interface

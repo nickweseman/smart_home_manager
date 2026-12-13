@@ -94,7 +94,7 @@ class Settings:
         default_factory=lambda: float(os.getenv("SHM_DISCOVERY_INTERVAL", "60"))
     )
     arp_interval: float = field(
-        default_factory=lambda: float(os.getenv("SHM_ARP_INTERVAL", "1.5"))
+        default_factory=lambda: float(os.getenv("SHM_ARP_INTERVAL", "0.5"))
     )
     protected_macs: frozenset[str] = field(
         default_factory=lambda: _parse_mac_set(os.getenv("SHM_PROTECTED_MACS", ""))

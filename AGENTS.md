@@ -106,6 +106,12 @@ The work goes in phases; do one phase at a time and stop for the user's check.
    cancels itself within one discovery cycle. `_is_real_lan_mac` filters every discovery source and
    `_purge_blackhole_device_records` deletes any such record. The router's blackhole entries are kept only as
    confirmation that a block took effect (`get_gateway_blackholed_ips` → `enforcement.code = "confirmed"`).
+   The BGW320 lists the blackhole MAC under only one IP at a time, so "confirmed" covers one paused device.
+
+7. **Keep `SHM_ARP_INTERVAL` at 0.5 s (the enforcer's floor).** At 1.5 s a Shield wired straight into the
+   BGW320 kept streaming while paused: the router and the device refresh each other's real MACs with
+   unicast ARP the host PC cannot see, and the gaps between re-poisons were enough to carry video.
+   Wi-Fi devices were fine at 1.5 s. Verified live: 0.5 s stops the wired Shield.
 
 ## Working rules
 - Ask before deviating from what the user asked for in the current phase.
