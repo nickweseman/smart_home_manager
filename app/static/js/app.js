@@ -156,6 +156,15 @@
                   ${g.member_count} device${g.member_count === 1 ? "" : "s"}
                   ${g.blocked_count ? ` · ${g.blocked_count} currently paused` : ""}
                   ${g.reason && g.action !== "none" ? ` · ${esc(g.reason)}` : ""}
+                  ${(() => {
+                    if (!isPaused) return "";
+                    const leaking = (g.device_ids || [])
+                      .map((id) => devMap.get(id))
+                      .filter((d) => d && isLeakingPause(d)).length;
+                    return leaking
+                      ? `<br><span class="badge badge-danger">${leaking} not actually blocked</span> see Devices tab`
+                      : "";
+                  })()}
                 </div>
               </div>
             </div>
@@ -185,7 +194,46 @@
       .join("");
   }
 
+  // Is a paused device really cut off? Mirrors Reconciler.enforcement_status() codes.
+  const ENFORCEMENT_LABELS = {
+    confirmed: ["badge-ok", "Blocking ✓", "Router confirms the block is in effect."],
+    blocking: ["badge-ok", "Blocking", "Sending block packets; router has not confirmed yet."],
+    waiting: ["badge-dry", "Not blocking yet", "Device is not answering on this IP. Blocking starts the moment it shows up."],
+    no_ip: ["badge-danger", "Not blocking", "No IP address known for this device, so it cannot be blocked."],
+    ip_conflict: ["badge-danger", "Not blocking", "Another device record claims the same IP, so blocking is skipped for safety."],
+    dry_run: ["badge-dry", "Dry run", "Enforcer is in dry-run mode; nothing is actually blocked."],
+    pending: ["badge-muted", "Applying…", "Waiting for the next reconcile pass."],
+  };
+
+  // True when a paused device looks online but the block is not in effect.
+  function isLeakingPause(d) {
+    if (!d.enforcement) return false;
+    const code = d.enforcement.code;
+    return code === "no_ip" || code === "ip_conflict" || (code === "waiting" && d.active);
+  }
+
+  function enforcementBadge(d) {
+    if (!d.enforcement) return { badge: "", note: "" };
+    if (d.enforcement.code === "waiting" && !d.active) {
+      return {
+        badge: `<span class="badge badge-muted">Waiting</span>`,
+        note: "Offline: blocking starts the moment it comes online.",
+      };
+    }
+    const [cls, label, note] = ENFORCEMENT_LABELS[d.enforcement.code] || [
+      "badge-muted",
+      d.enforcement.code,
+      "",
+    ];
+    const ip = d.enforcement.ip ? ` (${d.enforcement.ip})` : "";
+    return {
+      badge: `<span class="badge ${cls}" title="${esc(note)}">${esc(label)}</span>`,
+      note: `${esc(label)}${esc(ip)}: ${esc(note)}`,
+    };
+  }
+
   function renderDeviceCard(d, groupMap) {
+    const enforcement = enforcementBadge(d);
     const dotClass = d.blocked ? "dot-blocked" : d.active ? "dot-online" : "dot-offline";
     const ends = formatEndsAt(d.ends_at);
     const stateBadge = d.protected
@@ -239,12 +287,14 @@
               <span class="dot ${dotClass}"></span>
               <span class="card-title">${esc(d.name)}</span>
               ${stateBadge}
+              ${enforcement.badge}
             </div>
             <div class="card-meta">
               ${esc(d.last_ip || "No IP")} · ${esc(d.mac)}
               ${d.vendor ? ` · ${esc(d.vendor)}` : ""}
               ${d.connection_type ? ` · ${esc(d.connection_type)}` : ""}
               ${d.blocked || d.has_manual_override ? `<br>${esc(d.reason)}` : ""}
+              ${enforcement.note ? `<br>${enforcement.note}` : ""}
             </div>
           </div>
           <button

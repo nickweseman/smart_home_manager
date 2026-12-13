@@ -43,6 +43,10 @@ class NoopEnforcer(BaseEnforcer):
                 logger.info("[DRY-RUN] Released all %d blocked device(s).", len(self._targets))
             self._targets.clear()
 
+    def target_status(self) -> dict[int, dict]:
+        with self._lock:
+            return {t.device_id: {"state": "dry_run", "ip": t.ip} for t in self._targets.values()}
+
     def status(self) -> dict:
         with self._lock:
             return {

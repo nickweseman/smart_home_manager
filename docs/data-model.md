@@ -66,7 +66,7 @@ Evaluated independently for each device at `now_utc`:
 ## REST API & iOS Shortcuts Endpoints
 All `/api/*` responses include `Cache-Control: no-store, no-cache, must-revalidate, max-age=0` so iOS Safari/Edge never serve stale state.
 
-- `GET /api/state` — Full snapshot (devices with effective state, `vendor`, `favorite`, + group IDs; groups with effective state + member IDs; schedules; enforcer status; recent audit log).
+- `GET /api/state` — Full snapshot (devices with effective state, `enforcement` status (see below), `vendor`, `favorite`, + group IDs; groups with effective state + member IDs; schedules; enforcer status; recent audit log).
 - `POST /api/devices` / `PATCH /api/devices/{id}` / `DELETE /api/devices/{id}` — Add, edit (`name`, `protected`, `favorite`, `group_ids`), or remove non-protected devices.
 - `PUT /api/favorites` — Bulk-update favorite devices pinned on the Groups tab (`{"device_ids": [...]}`).
 - `POST /api/devices/{id}/rule` — Body `{"action": "block"|"allow", "duration_minutes": 60 | null}` (or `DELETE /api/devices/{id}/rules` to clear manual overrides).
@@ -103,3 +103,23 @@ enforced once another device holds that IP:
    `blocked` in `/api/state` but is not sent to the enforcer.
 3. **`ArpEnforcer.sync`** drops any IP claimed by more than one MAC.
 4. **Liveness probes** count a target as alive only if the ARP reply's MAC matches (never on IP alone).
+5. **Discovery ignores `BLACKHOLE_MAC`.** While a block works, the BGW320 lists the paused IP under
+   `02:53:48:4d:00:01`. That record is never stored as a device (it would claim the IP and cancel the
+   pause); it is only used as router confirmation (`get_gateway_blackholed_ips`).
+6. **Blocked device moves IP.** When the ARP sniffer sees a blocked MAC sending ARP from a new IP, the
+   enforcer follows it immediately (`_ip_overrides`) and the reconciler writes the new `last_ip`
+   (clearing it from other records, audit `ip_change`). Rejected: `0.0.0.0` (DHCP DAD probes), the
+   gateway/host IPs, broadcast/link-local, anything outside the gateway's /24, and IPs another blocked
+   target holds.
+
+### Enforcement status (`devices[].enforcement` in `GET /api/state`)
+`null` unless the device is paused. Otherwise `{code, ip}` from `Reconciler.enforcement_status()`:
+| code | meaning |
+|---|---|
+| `confirmed` | Block packets are being sent **and** the router's `devices.ha` shows the IP under `BLACKHOLE_MAC` (last read < 180 s). |
+| `blocking` | Device is online and block packets are being sent. |
+| `waiting` | Sent to the enforcer but the device is not answering on that IP (offline, or moved). UI flags it red only when the device looks online. |
+| `no_ip` | No `last_ip`, so nothing can be blocked. |
+| `ip_conflict` | Another active record claims the same IP; skipped for safety. |
+| `dry_run` | Noop enforcer. |
+| `pending` | Not (yet) accepted by the enforcer (next reconcile pass, or refused by an enforcer guard). |

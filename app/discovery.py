@@ -5,6 +5,8 @@ import logging
 import re
 import socket
 import subprocess
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -298,7 +300,7 @@ def _is_real_lan_mac(mac: str) -> bool:
     return bool(mac) and is_valid_unicast_mac(mac) and mac != BLACKHOLE_MAC
 
 
-def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
+def parse_bgw320_devices_html(html: str, include_blackhole: bool = False) -> list[DiscoveredDevice]:
     """Parse the unauthenticated AT&T BGW320-500 /cgi-bin/devices.ha page.
 
     Supports both vertical key-value block tables (standard BGW320 firmware) and
@@ -306,6 +308,14 @@ def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
     """
     soup = BeautifulSoup(html, "html.parser")
     devices: dict[str, DiscoveredDevice] = {}
+    # The router may list BLACKHOLE_MAC once per blocked IP: keep every one of those.
+    blackholed: list[DiscoveredDevice] = []
+
+    def _keep(rec: DiscoveredDevice) -> None:
+        if normalize_mac(rec.mac) == BLACKHOLE_MAC:
+            blackholed.append(rec)
+        else:
+            devices[rec.mac] = rec
 
     for table in soup.find_all("table"):
         text = table.get_text(" ", strip=True)
@@ -335,7 +345,7 @@ def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
                 }
                 rec = _finalize_kv_record(kv)
                 if rec:
-                    devices[rec.mac] = rec
+                    _keep(rec)
             continue
 
         # Vertical key-value blocks (BGW320 renders 1 device per table or separated by blank/divider rows)
@@ -346,7 +356,7 @@ def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
                 if current:
                     rec = _finalize_kv_record(current)
                     if rec:
-                        devices[rec.mac] = rec
+                        _keep(rec)
                     current = {}
                 continue
 
@@ -358,7 +368,7 @@ def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
             if "mac" in key_low and any("mac" in k.lower() for k in current):
                 rec = _finalize_kv_record(current)
                 if rec:
-                    devices[rec.mac] = rec
+                    _keep(rec)
                 current = {}
 
             if key:
@@ -367,9 +377,39 @@ def parse_bgw320_devices_html(html: str) -> list[DiscoveredDevice]:
         if current:
             rec = _finalize_kv_record(current)
             if rec:
-                devices[rec.mac] = rec
+                _keep(rec)
 
+    if include_blackhole:
+        return [d for d in devices.values() if _is_real_lan_mac(d.mac)] + blackholed
     return [d for d in devices.values() if _is_real_lan_mac(d.mac)]
+
+
+# IPs the BGW320's own table currently maps to BLACKHOLE_MAC, i.e. independent confirmation
+# from the router that an ARP block has taken effect at the gateway.
+_gateway_blackholed_lock = threading.Lock()
+_gateway_blackholed: tuple[frozenset[str], float] = (frozenset(), 0.0)
+GATEWAY_CONFIRMATION_MAX_AGE = 180.0
+
+
+def blackholed_ips_from_bgw(devices: list[DiscoveredDevice]) -> frozenset[str]:
+    return frozenset(
+        d.ip for d in devices if normalize_mac(d.mac) == BLACKHOLE_MAC and d.active and d.ip
+    )
+
+
+def record_gateway_blackholed_ips(ips: frozenset[str]) -> None:
+    global _gateway_blackholed
+    with _gateway_blackholed_lock:
+        _gateway_blackholed = (frozenset(ips), time.monotonic())
+
+
+def get_gateway_blackholed_ips(max_age: float = GATEWAY_CONFIRMATION_MAX_AGE) -> frozenset[str]:
+    """IPs the router showed under BLACKHOLE_MAC on its last read (empty if that read is stale)."""
+    with _gateway_blackholed_lock:
+        ips, at = _gateway_blackholed
+    if not at or time.monotonic() - at > max_age:
+        return frozenset()
+    return ips
 
 
 def fetch_bgw320_devices(gateway_ip: str = "192.168.1.254", timeout: float = 10.0) -> list[DiscoveredDevice]:
@@ -377,7 +417,9 @@ def fetch_bgw320_devices(gateway_ip: str = "192.168.1.254", timeout: float = 10.
     url = f"http://{gateway_ip}/cgi-bin/devices.ha"
     response = httpx.get(url, timeout=timeout, follow_redirects=True)
     response.raise_for_status()
-    return parse_bgw320_devices_html(response.text)
+    all_devices = parse_bgw320_devices_html(response.text, include_blackhole=True)
+    record_gateway_blackholed_ips(blackholed_ips_from_bgw(all_devices))
+    return [d for d in all_devices if _is_real_lan_mac(d.mac)]
 
 
 def _is_usable_lan_ip(ip: str, network: ipaddress.IPv4Network | None = None) -> bool:

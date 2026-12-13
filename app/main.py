@@ -281,6 +281,8 @@ def create_app(
             if r.source == "manual" and is_rule_active(r, now_utc)
         }
 
+        enforcement = reconciler.enforcement_status()
+
         devices_out = []
         for d in dev_records:
             raw = raw_devs[d.id]
@@ -308,6 +310,12 @@ def create_app(
                     "has_manual_override": ("device", d.id) in active_manual_targets,
                     "enforced_blocked": bool(enf["blocked"]) if enf else False,
                     "enforced_since": enf["since"] if enf else None,
+                    # Is the pause actually in effect on the network? None when not paused.
+                    "enforcement": (
+                        enforcement.get(d.id, {"code": "pending", "ip": d.last_ip})
+                        if st.blocked and not d.protected
+                        else None
+                    ),
                 }
             )
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import ipaddress
 import os
 import re
 import subprocess
@@ -76,6 +77,9 @@ class ArpEnforcer(BaseEnforcer):
         self._last_probe: dict[str, float] = {}
         self._poisoned_macs: set[str] = set()
         self._pending_restore: list[BlockedTarget] = []
+        self._last_poison_at: dict[str, float] = {}
+        # mac -> (old_ip, new_ip): IP changes seen by the sniffer before discovery catches up
+        self._ip_overrides: dict[str, tuple[str, str]] = {}
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -264,6 +268,31 @@ class ArpEnforcer(BaseEnforcer):
             return True
         return False
 
+    def _is_acceptable_new_ip(self, ip: str, mac: str) -> bool:
+        """Can a blocked target that is *sending* ARP from `ip` safely be moved to it?
+
+        Caller holds self._lock. Rejects DAD probes (0.0.0.0), non-LAN addresses, the
+        gateway/host IPs, and any IP another blocked target already holds.
+        """
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return False
+        if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local:
+            return False
+        if not addr.is_private or str(addr).endswith(".255"):
+            return False
+        if ip in (self.gateway_ip, self.host_ip):
+            return False
+        if self.gateway_ip:
+            try:
+                lan = ipaddress.IPv4Network(f"{self.gateway_ip}/24", strict=False)
+                if addr not in lan:
+                    return False
+            except ValueError:
+                return False
+        return not any(t.ip == ip and t.mac != mac for t in self._targets.values())
+
     def _probe_target_alive(self, target: BlockedTarget) -> bool:
         """Send a harmless ARP who-has to check if `target` is currently online on L2."""
         if not target.ip or not self._resolved_iface:
@@ -317,6 +346,7 @@ class ArpEnforcer(BaseEnforcer):
         sendp([to_target, to_gateway], iface=self._resolved_iface, verbose=False)
         with self._lock:
             self._poisoned_macs.add(target.mac)
+            self._last_poison_at[target.mac] = time.monotonic()
 
     def _restore_target(self, target: BlockedTarget, count: int = 5) -> None:
         if not self.gateway_mac or not target.ip or not target.mac:
@@ -425,12 +455,22 @@ class ArpEnforcer(BaseEnforcer):
 
         src_mac = normalize_mac(getattr(arp, "hwsrc", ""))
         pdst = str(getattr(arp, "pdst", ""))
+        psrc = str(getattr(arp, "psrc", ""))
 
         target: BlockedTarget | None = None
         mark_alive = False
         newly_alive = False
+        ip_change: tuple[BlockedTarget, str] | None = None
         with self._lock:
             if src_mac in self._targets:
+                current = self._targets[src_mac]
+                if psrc and psrc != current.ip and self._is_acceptable_new_ip(psrc, src_mac):
+                    moved = BlockedTarget(
+                        device_id=current.device_id, mac=current.mac, ip=psrc, name=current.name
+                    )
+                    self._targets[src_mac] = moved
+                    self._ip_overrides[src_mac] = (current.ip, psrc)
+                    ip_change = (current, psrc)
                 target = self._targets[src_mac]
                 mark_alive = True
                 now = time.monotonic()
@@ -443,6 +483,22 @@ class ArpEnforcer(BaseEnforcer):
                     ):
                         target = candidate
                         break
+
+        if ip_change is not None:
+            old, new_ip = ip_change
+            logger.info(
+                "ARP blocked target changed IP — now pausing %s (%s) at %s (was %s)",
+                old.name,
+                old.mac,
+                new_ip,
+                old.ip,
+            )
+            callback = self.on_ip_change
+            if callback is not None:
+                try:
+                    callback(old.device_id, old.mac, old.ip, new_ip)
+                except Exception as exc:
+                    logger.warning("on_ip_change callback failed for %s: %s", old.mac, exc)
 
         if target is not None and mark_alive and newly_alive:
             logger.info(
@@ -502,16 +558,28 @@ class ArpEnforcer(BaseEnforcer):
     def sync(self, targets: list[BlockedTarget]) -> None:
         """Non-blocking sync: updates desired target set and wakes the ARP worker immediately."""
         safe_targets: dict[str, BlockedTarget] = {}
+        with self._lock:
+            overrides = dict(self._ip_overrides)
+        resolved: list[BlockedTarget] = []
+        dropped_overrides: set[str] = set()
+        for t in targets:
+            mac = normalize_mac(t.mac)
+            ip = t.ip.strip()
+            override = overrides.get(mac)
+            if override is not None:
+                old_ip, new_ip = override
+                if ip == old_ip:
+                    ip = new_ip  # DB still has the pre-move IP; keep following the device
+                else:
+                    overrides.pop(mac, None)  # DB caught up (or moved again): trust DB
+                    dropped_overrides.add(mac)
+            resolved.append(BlockedTarget(device_id=t.device_id, mac=mac, ip=ip, name=t.name))
+        targets = resolved
         macs_by_ip: dict[str, set[str]] = {}
         for t in targets:
-            macs_by_ip.setdefault(t.ip.strip(), set()).add(normalize_mac(t.mac))
+            macs_by_ip.setdefault(t.ip, set()).add(t.mac)
         for t in targets:
-            norm = BlockedTarget(
-                device_id=t.device_id,
-                mac=normalize_mac(t.mac),
-                ip=t.ip.strip(),
-                name=t.name,
-            )
+            norm = t
             if self._is_self_or_gateway(norm):
                 logger.warning("Refusing to ARP-block protected/self/gateway target: %s", norm)
                 continue
@@ -521,8 +589,19 @@ class ArpEnforcer(BaseEnforcer):
             safe_targets[norm.mac] = norm
 
         with self._lock:
+            # Keep overrides the sniffer recorded while we were computing (not in our copy).
+            for mac, ov in self._ip_overrides.items():
+                if mac in dropped_overrides or mac in overrides:
+                    continue
+                overrides[mac] = ov
+                t = safe_targets.get(mac)
+                if t is not None and t.ip == ov[0]:
+                    safe_targets[mac] = BlockedTarget(t.device_id, t.mac, ov[1], t.name)
             old_map = dict(self._targets)
             self._targets = safe_targets
+            self._ip_overrides = {
+                mac: ov for mac, ov in overrides.items() if mac in safe_targets
+            }
 
             added = [t for mac, t in safe_targets.items() if mac not in old_map]
             removed = [t for mac, t in old_map.items() if mac not in safe_targets]
@@ -537,6 +616,7 @@ class ArpEnforcer(BaseEnforcer):
                 self._poisoned_macs.discard(t.mac)
                 self._alive_until.pop(t.mac, None)
                 self._last_probe.pop(t.mac, None)
+                self._last_poison_at.pop(t.mac, None)
                 if was_poisoned:
                     self._pending_restore.append(t)
 
@@ -554,6 +634,8 @@ class ArpEnforcer(BaseEnforcer):
             self._last_probe.clear()
             self._poisoned_macs.clear()
             self._pending_restore.clear()
+            self._last_poison_at.clear()
+            self._ip_overrides.clear()
 
         seen: set[str] = set()
         for t in previous:
@@ -567,6 +649,20 @@ class ArpEnforcer(BaseEnforcer):
                 logger.warning("ARP restore failed during release_all for %s: %s", t.mac, exc)
         if seen:
             logger.info("ARP release_all restored %d active device(s).", len(seen))
+
+    def target_status(self) -> dict[int, dict]:
+        now = time.monotonic()
+        out: dict[int, dict] = {}
+        with self._lock:
+            for mac, t in self._targets.items():
+                alive = now < self._alive_until.get(mac, 0.0)
+                last_poison = self._last_poison_at.get(mac)
+                out[t.device_id] = {
+                    "state": "blocking" if alive and last_poison is not None else "waiting",
+                    "ip": t.ip,
+                    "last_poison_age": round(now - last_poison, 1) if last_poison else None,
+                }
+        return out
 
     def status(self) -> dict:
         now = time.monotonic()

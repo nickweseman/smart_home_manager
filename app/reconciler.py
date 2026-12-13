@@ -6,8 +6,13 @@ import threading
 from datetime import datetime, timezone
 
 from app.config import Settings, normalize_mac
-from app.db import Database, utc_now_iso
-from app.discovery import get_local_host_ip, get_local_host_macs, sync_discovered_devices
+from app.db import Database, log_audit, utc_now_iso
+from app.discovery import (
+    get_gateway_blackholed_ips,
+    get_local_host_ip,
+    get_local_host_macs,
+    sync_discovered_devices,
+)
 from app.enforcers.base import BaseEnforcer, BlockedTarget
 from app.resolver import ResolvedState, load_snapshot_from_db, resolve_all_devices
 
@@ -30,6 +35,10 @@ class Reconciler:
         self._last_discovery_source: str = ""
         self._host_macs = get_local_host_macs(cfg.gateway_ip)
         self._host_ip = get_local_host_ip(cfg.gateway_ip)
+        # device_id -> why a paused device is / is not handed to the enforcer (last pass)
+        self._block_plan: dict[int, dict] = {}
+        self._plan_lock = threading.Lock()
+        self.enforcer.on_ip_change = self._handle_enforcer_ip_change
 
     def start(self) -> None:
         self._stop.clear()
@@ -102,6 +111,7 @@ class Reconciler:
                     ip_claimants.setdefault(dev.last_ip, []).append(dev.id)
 
             targets: list[BlockedTarget] = []
+            block_plan: dict[int, dict] = {}
             for dev in devices:
                 state = resolved[dev.id]
                 # Defense-in-depth self-lockout guard
@@ -141,8 +151,11 @@ class Reconciler:
                     ),
                 )
 
+                if effective_blocked and not dev.last_ip:
+                    block_plan[dev.id] = {"code": "no_ip", "ip": ""}
                 if effective_blocked and dev.last_ip:
                     if not self._owns_ip(dev.id, dev.last_ip, ip_claimants, active_ids):
+                        block_plan[dev.id] = {"code": "ip_conflict", "ip": dev.last_ip}
                         logger.warning(
                             "Not enforcing block on %s (%s): IP %s is also claimed by another "
                             "device (stale DHCP lease?)",
@@ -151,6 +164,7 @@ class Reconciler:
                             dev.last_ip,
                         )
                         continue
+                    block_plan[dev.id] = {"code": "sent", "ip": dev.last_ip}
                     targets.append(
                         BlockedTarget(
                             device_id=dev.id,
@@ -161,6 +175,8 @@ class Reconciler:
                     )
 
         self.enforcer.sync(targets)
+        with self._plan_lock:
+            self._block_plan = block_plan
         self._last_reconcile_at = now_iso
         return resolved
 
@@ -201,6 +217,50 @@ class Reconciler:
                 )
             except asyncio.TimeoutError:
                 pass
+
+    def _handle_enforcer_ip_change(self, device_id: int, mac: str, old_ip: str, new_ip: str) -> None:
+        """A blocked device was seen sending ARP from a new IP: record it like discovery would."""
+        with self.db.connect() as conn:
+            cur = conn.execute(
+                "UPDATE devices SET last_ip = ?, active = 1, last_seen = ? WHERE id = ? AND mac = ?",
+                (new_ip, utc_now_iso(), device_id, normalize_mac(mac)),
+            )
+            if cur.rowcount:
+                # Same stale-IP rule as discovery: the active holder owns the IP.
+                conn.execute(
+                    "UPDATE devices SET last_ip = '' WHERE last_ip = ? AND id != ?",
+                    (new_ip, device_id),
+                )
+                log_audit(conn, "enforcer", "ip_change", f"#{device_id} {old_ip} -> {new_ip}")
+
+    def enforcement_status(self) -> dict[int, dict]:
+        """Per paused device: is the block really in effect, and if not, why.
+
+        code: confirmed | blocking | waiting | no_ip | ip_conflict | dry_run | pending
+        """
+        with self._plan_lock:
+            plan = dict(self._block_plan)
+        live = self.enforcer.target_status()
+        router_ips = get_gateway_blackholed_ips()
+        out: dict[int, dict] = {}
+        for device_id, entry in plan.items():
+            code = entry["code"]
+            ip = entry["ip"]
+            if code == "sent":
+                t = live.get(device_id)
+                if t is None:
+                    code = "pending"
+                else:
+                    ip = t.get("ip") or ip
+                    state = t.get("state")
+                    if state == "dry_run":
+                        code = "dry_run"
+                    elif state == "blocking":
+                        code = "confirmed" if ip in router_ips else "blocking"
+                    else:
+                        code = "waiting"
+            out[device_id] = {"code": code, "ip": ip}
+        return out
 
     def status(self) -> dict:
         return {

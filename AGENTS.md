@@ -67,7 +67,7 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 - `tests/`: `test_resolver.py` (precedence, overrides, schedules, DST, BGW HTML & vendor helpers,
   `ArpEnforcer` blackhole/guard tests) and `test_api.py` (end-to-end API, favorites, delete, legacy
   DB migration, shortcuts, panic, auth, and `no-store` cache headers), plus `test_adversarial.py` (malformed input, unsafe MACs/IPs,
-  stale-IP reuse, bad timezones, dangling references, and enforcer guard edge cases).
+  stale-IP reuse, bad timezones, dangling references, and enforcer guard edge cases). `test_enforcement_status.py` covers per-device enforcement status and blocked-device IP-change tracking.
 
 ## Critical Hard-Won Gotchas (Do Not Regress)
 1. **Windows Npcap ARP loopback self-poisoning (`app/enforcers/arp.py`):**
@@ -104,7 +104,8 @@ The work goes in phases; do one phase at a time and stop for the user's check.
    own `devices.ha` lists the paused IP under `02:53:48:4d:00:01`. If discovery saves that, the fake
    device "claims" the IP, the stale-IP rule wipes the real device's `last_ip`, and the pause silently
    cancels itself within one discovery cycle. `_is_real_lan_mac` filters every discovery source and
-   `_purge_blackhole_device_records` deletes any such record.
+   `_purge_blackhole_device_records` deletes any such record. The router's blackhole entries are kept only as
+   confirmation that a block took effect (`get_gateway_blackholed_ips` → `enforcement.code = "confirmed"`).
 
 ## Working rules
 - Ask before deviating from what the user asked for in the current phase.
