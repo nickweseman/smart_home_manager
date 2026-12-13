@@ -116,7 +116,7 @@ enforced once another device holds that IP:
 `null` unless the device is paused. Otherwise `{code, ip}` from `Reconciler.enforcement_status()`:
 | code | meaning |
 |---|---|
-| `confirmed` | Block packets are being sent **and** the router's `devices.ha` shows the IP under `BLACKHOLE_MAC` (last read < 180 s). |
+| `confirmed` | Block packets are being sent **and** the router's `devices.ha` shows the IP under `BLACKHOLE_MAC` (last read < 180 s). The BGW320 lists that MAC under only one IP at a time, so at most one paused device is `confirmed`; the rest show `blocking`. |
 | `blocking` | Device is online and block packets are being sent. |
 | `waiting` | Sent to the enforcer but the device is not answering on that IP (offline, or moved). UI flags it red only when the device looks online. |
 | `no_ip` | No `last_ip`, so nothing can be blocked. |

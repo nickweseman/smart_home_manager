@@ -31,9 +31,56 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 - **Hardening pass (adversarial tests):** **DONE.** `tests/test_adversarial.py` (64 cases) plus fixes for
   unsafe MACs, invalid IPs, stale-IP reuse, FK 500s on unknown group members, blank names, malformed tz,
   and constant-time token compare. See "Input Validation & Safety Invariants" in `docs/data-model.md`.
-  **No phase is in progress;** the next session starts fresh and should ask the user what to do next.
-- **Fallback (no longer needed unless edge cases appear):** `app/enforcers/bgw_packetfilter.py`
+- **Active LAN ARP sweep (2026-12-12):** **DONE.** Discovery merges BGW320 `devices.ha` with a Scapy
+  ARP sweep of the /24 and the OS ARP cache, so wired devices the BGW320 omits or marks off are found.
+- **Pause-reliability pass (2026-12-13):** **DONE & VERIFIED LIVE.**
+  - Fixed a self-cancelling pause: the BGW320 lists a blocked IP under `BLACKHOLE_MAC`, discovery saved
+    that as a device, and it wiped the real device's IP (gotcha #6).
+  - Per-device **enforcement status** in `/api/state` and the UI (`Blocking ✓` / `Blocking` /
+    `Not blocking yet` / `Waiting` / `Not blocking` / `Dry run` / `Applying…`), plus a red
+    "N not actually blocked" warning on paused group cards.
+  - The ARP sniffer follows a paused device to a new IP immediately and records it (audit `ip_change`).
+  - `SHM_ARP_INTERVAL` default lowered 1.5 s → 0.5 s (gotcha #7).
+  - Verified on the live LAN: a streaming box is cut off both on Wi-Fi and wired directly into the BGW320.
+- **No phase is in progress.** The next session starts fresh and should ask the user what to do next.
+  Candidate follow-ups are listed under "Open follow-ups" below; do not start them unasked.
+- **Fallback (not built; only if ARP fails again):** `app/enforcers/bgw_packetfilter.py`
   behind `BaseEnforcer` remains an option without touching the DB schema, resolver, API, or UI.
+
+## Open follow-ups (not started; offer, don't assume)
+1. **Per-device block confirmation by sniffing.** `confirmed` relies on the BGW320's `devices.ha`, which
+   lists `BLACKHOLE_MAC` under only one IP at a time, so at most one paused device shows `Blocking ✓`.
+   Frames addressed to `BLACKHOLE_MAC` are forwarded to the host PC's port, so counting gateway→target
+   frames to the blackhole would confirm every paused device independently.
+2. **Host PC's own ARP cache gets poisoned for paused IPs.** The `to_gateway` frame (psrc = target IP,
+   hwsrc = `BLACKHOLE_MAC`) loops back through Npcap into Windows, so the host PC cannot reach a paused
+   device (harmless to blocking; breaks e.g. casting discovery from the PC). Fix like `_pin_gateway_arp`,
+   or restore the host entry on unblock.
+3. **New / randomized-MAC device alerts.** iOS/Android "Private Wi-Fi Address" (rotating) creates a new
+   device record outside its groups, so it escapes a group pause. Options: alert on new devices, or put
+   new devices into a quarantine group.
+4. **BGW320 packet-filter enforcer** (see Fallback) if ARP ever fails for a device again.
+
+## Known limits of ARP blocking (explain to the user when relevant)
+- Only the route to the internet is cut; LAN-local traffic (Plex/NAS, casting, local game streaming) keeps working.
+- Devices can leave the LAN: cellular data, hotspots, neighbors' Wi-Fi, or a travel router (which hides
+  everything behind its own MAC).
+- Each network adapter has its own MAC (e.g. a device's Wi-Fi and Ethernet), and each must be in the group.
+- The app fails open: if the host PC sleeps, reboots, or the service stops, every pause is lifted.
+- Video apps buffer minutes of content; test a pause by starting **new** content, not by watching
+  something already playing.
+- If AT&T firmware re-enables IPv6 on the BGW320, IPv6 traffic bypasses ARP blocking entirely.
+
+## Debugging a pause that "doesn't work"
+1. Check the device's enforcement badge in the UI (or `devices[].enforcement` in `/api/state`).
+2. `smart_home_manager.log` lines, in order: `ARP QUEUED BLOCK` (sent to enforcer) → `ARP target online —
+   actively pausing` (probe answered) or `ARP target online (sniffed)` (sniffer saw it) → packets flowing.
+   `QUEUED` with no `online` line means the device never answered on that IP. `Refusing to ARP-block` /
+   `Not enforcing block` mean a safety guard skipped it. `changed IP` means the sniffer followed a move.
+3. Live wire check (Admin shell, `.venv` Python + Scapy `sniff`): IP frames addressed to `BLACKHOLE_MAC`
+   for the target's IP show which side is poisoned (gateway→target and target→gateway). If a device still
+   works while few of its frames go to the blackhole, its real traffic is flowing on real MACs.
+4. Don't trust BGW320 "on/off" or connection labels as ground truth: they lag and misreport wired devices.
 
 ## Layout
 - `app/main.py`: FastAPI REST API, lifespan startup/shutdown, `Cache-Control: no-store` middleware
@@ -44,16 +91,21 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 - `app/resolver.py`: Pure precedence & schedule engine (`resolve_all_devices`, `resolve_groups`,
   `is_schedule_active`).
 - `app/discovery.py`: Read-only AT&T BGW320 `http://192.168.1.254/cgi-bin/devices.ha` parser (10s
-  timeout), local OS ARP cache fallback, offline Scapy OUI vendor enrichment + randomized MAC
-  detection, connection-type cleanup, and auto-protection of gateway & all host PC NICs (`getmac` + Scapy).
+  timeout), active Scapy LAN ARP sweep, local OS ARP cache fallback, offline Scapy OUI vendor enrichment +
+  randomized MAC detection, connection-type cleanup, auto-protection of gateway & all host PC NICs
+  (`getmac` + Scapy), `BLACKHOLE_MAC` filtering/purge (`_is_real_lan_mac`), and router block
+  confirmation (`get_gateway_blackholed_ips`).
 - `app/reconciler.py`: Periodic (15s) + on-demand reconciler syncing desired DB state → `enforcement_state`
-  and the active `BaseEnforcer`.
+  and the active `BaseEnforcer`; per-device `enforcement_status()` for the UI and
+  `_handle_enforcer_ip_change` (writes a moved device's new IP to the DB).
 - `app/enforcers/`:
-  - `base.py`: `BaseEnforcer` abstract interface & `BlockedTarget` dataclass.
+  - `base.py`: `BaseEnforcer` abstract interface (`sync`, `release_all`, `status`, `target_status`,
+    optional `on_ip_change` hook) & `BlockedTarget` dataclass.
   - `noop.py`: Safe dry-run enforcer (default `SHM_ENFORCER=noop`).
   - `arp.py`: Native Windows Scapy + Npcap bidirectional ARP blackhole enforcer (`BLACKHOLE_MAC`,
     static active-store Windows gateway ARP pinning via `netsh`, L2 liveness probing so offline MACs
-    are never flooded, reactive ARP sniffer, non-blocking `sync()`, and ARP restoration on unblock/shutdown).
+    are never flooded, reactive ARP sniffer that also follows blocked devices to new IPs
+    (`_ip_overrides`), per-target status, non-blocking `sync()`, and ARP restoration on unblock/shutdown).
 - `app/static/`: Zero-build-step phone-first PWA (`index.html`, `manifest.webmanifest`, `icon.svg`,
   `css/app.css`, `js/app.js`).
 - `scripts/`:
@@ -64,10 +116,15 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     Startup scheduled task (`NT AUTHORITY\SYSTEM`, highest privileges, no 72h timeout).
 - `docs/data-model.md`: SQLite schema, precedence rules, overnight schedule math, and API contract.
   **Read it before touching data or resolver logic.**
-- `tests/`: `test_resolver.py` (precedence, overrides, schedules, DST, BGW HTML & vendor helpers,
-  `ArpEnforcer` blackhole/guard tests) and `test_api.py` (end-to-end API, favorites, delete, legacy
-  DB migration, shortcuts, panic, auth, and `no-store` cache headers), plus `test_adversarial.py` (malformed input, unsafe MACs/IPs,
-  stale-IP reuse, bad timezones, dangling references, and enforcer guard edge cases). `test_enforcement_status.py` covers per-device enforcement status and blocked-device IP-change tracking.
+- `tests/` (113 tests, all passing as of 2026-12-13):
+  - `test_resolver.py`: precedence, overrides, schedules, DST, BGW HTML & vendor helpers, `ArpEnforcer`
+    blackhole/guard tests.
+  - `test_api.py`: end-to-end API, favorites, delete, legacy DB migration, shortcuts, panic, auth, and
+    `no-store` cache headers.
+  - `test_adversarial.py`: malformed input, unsafe MACs/IPs, stale-IP reuse, bad timezones, dangling
+    references, enforcer guard edge cases, and the `BLACKHOLE_MAC` self-cancel regression.
+  - `test_enforcement_status.py`: per-device enforcement status codes, router confirmation, and
+    blocked-device IP-change tracking (including unsafe-IP rejections).
 
 ## Critical Hard-Won Gotchas (Do Not Regress)
 1. **Windows Npcap ARP loopback self-poisoning (`app/enforcers/arp.py`):**
@@ -108,10 +165,10 @@ The work goes in phases; do one phase at a time and stop for the user's check.
    confirmation that a block took effect (`get_gateway_blackholed_ips` → `enforcement.code = "confirmed"`).
    The BGW320 lists the blackhole MAC under only one IP at a time, so "confirmed" covers one paused device.
 
-7. **Keep `SHM_ARP_INTERVAL` at 0.5 s (the enforcer's floor).** At 1.5 s a Shield wired straight into the
-   BGW320 kept streaming while paused: the router and the device refresh each other's real MACs with
-   unicast ARP the host PC cannot see, and the gaps between re-poisons were enough to carry video.
-   Wi-Fi devices were fine at 1.5 s. Verified live: 0.5 s stops the wired Shield.
+7. **Keep `SHM_ARP_INTERVAL` at 0.5 s (the enforcer's floor).** At 1.5 s a streaming box wired straight
+   into the BGW320 kept streaming while paused: the router and the device refresh each other's real MACs
+   with unicast ARP the host PC cannot see, and the gaps between re-poisons were enough to carry video.
+   Wi-Fi devices were fine at 1.5 s. Verified live: 0.5 s stops the wired device.
 
 ## Working rules
 - Ask before deviating from what the user asked for in the current phase.
@@ -137,7 +194,10 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 - Keep Windows IP forwarding **disabled** (default on Windows) so poisoned packets are dropped.
 - Shells: Claude Code runs Git Bash; Windows PowerShell 5.1 has no `&&` (use `;`).
 - Restarting the live service after code edits: right-click **`SmartHomeManager`** → **Run** in
-  Task Scheduler (or `Start-ScheduledTask -TaskName SmartHomeManager` in Admin PowerShell).
+  Task Scheduler (or `Start-ScheduledTask -TaskName SmartHomeManager` in Admin PowerShell). Claude Code's
+  shell is not elevated, so `Start-ScheduledTask` fails with "Access is denied": ask the user to restart.
+- Live `.env` must keep `SHM_ENFORCER=arp` and `SHM_ARP_INTERVAL=0.5`. The API token is in `.env`;
+  read it locally for `curl` diagnostics against `http://127.0.0.1:8000`, never print or commit it.
 
 ## Decided: do not raise again
 - **No hardware purchases** (no third-party router, no Raspberry Pi). Stay on AT&T BGW320-500 + existing always-on PC.

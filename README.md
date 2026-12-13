@@ -16,8 +16,9 @@ AT&T Smart Home Manager forces every device into a single rigid group — a devi
 - **Single Process:** FastAPI + SQLite + background reconciler running natively on an always-on Windows PC (wired Ethernet to the BGW320-500 recommended).
 - **Pluggable Enforcer (`BaseEnforcer`):**
   - `noop` (default): Safe dry-run mode — logs what would be blocked without touching the network.
-  - `arp`: Bidirectional ARP blackholing via Scapy + Npcap (instant cutoff, immune to DoH / iCloud Private Relay, fails open if the PC reboots, and sends real ARP restoration frames on release).
-- **Read-Only Router Discovery:** Polls `http://192.168.1.254/cgi-bin/devices.ha` (no login required) with OS ARP-table fallback, auto-protecting the gateway and host PC from self-lockout.
+  - `arp`: Bidirectional ARP blackholing via Scapy + Npcap (instant cutoff, immune to DoH / iCloud Private Relay and VPNs, fails open if the PC reboots, and sends real ARP restoration frames on release). Re-poisons every 0.5 s and follows a paused device to a new IP the moment it shows up.
+- **Read-Only Router Discovery:** Polls `http://192.168.1.254/cgi-bin/devices.ha` (no login required), plus an active LAN ARP sweep and the OS ARP table, auto-protecting the gateway and host PC from self-lockout.
+- **"Is it really blocked?" status:** Every paused device shows whether the block is actually in effect (and why not, if it isn't); paused groups warn when a member is online but not blocked.
 - **No Frontend Build Step:** Plain HTML/CSS/JS mobile-first PWA served from `app/static/`.
 
 See [docs/data-model.md](docs/data-model.md) for the full SQLite schema, precedence rules, and API contract.
@@ -94,5 +95,27 @@ Create an Apple Shortcut with a **Get Contents of URL** action (`Method: POST`) 
 
 ### 6. Run Tests
 ```powershell
-pytest
+.\.venv\Scripts\pytest.exe
 ```
+
+---
+
+## Troubleshooting: a paused device keeps working
+Check the second badge on the device card (next to **Paused**):
+
+| Badge | Meaning |
+|---|---|
+| **Blocking ✓** | Block packets are going out and the router confirms it (the router can only confirm one paused device at a time). |
+| **Blocking** | Device is online and block packets are going out. |
+| **Not blocking yet** | Device looks online but isn't answering on its known IP. |
+| **Waiting** | Device is offline; blocking starts the moment it comes back. |
+| **Not blocking** | No IP is known, or another device record claims the same IP. |
+
+Common reasons a paused device still seems to work:
+- **Video buffers.** Streaming apps hold minutes of video. Test by opening *new* content, not by watching something already playing.
+- **Multiple network adapters.** A device's Wi-Fi and Ethernet have different MACs; put both in the group.
+- **Private / rotating Wi-Fi addresses** on phones and tablets show up as new devices outside your groups.
+- **Local traffic** (Plex/NAS, casting, local game streaming) is never blocked: only internet access is cut.
+- **Other routes out:** cellular data, hotspots, a travel router, or IPv6 if it gets re-enabled on the BGW320.
+- **The host PC is off or asleep:** the app fails open, so pauses are lifted while it is down.
+- **`SHM_ARP_INTERVAL` above 0.5:** wired devices on the BGW320 can keep streaming in the gaps between re-poisons.
