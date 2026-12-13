@@ -62,7 +62,8 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   **Read it before touching data or resolver logic.**
 - `tests/`: `test_resolver.py` (precedence, overrides, schedules, DST, BGW HTML & vendor helpers,
   `ArpEnforcer` blackhole/guard tests) and `test_api.py` (end-to-end API, favorites, delete, legacy
-  DB migration, shortcuts, panic, auth, and `no-store` cache headers).
+  DB migration, shortcuts, panic, auth, and `no-store` cache headers), plus `test_adversarial.py` (malformed input, unsafe MACs/IPs,
+  stale-IP reuse, bad timezones, dangling references, and enforcer guard edge cases).
 
 ## Critical Hard-Won Gotchas (Do Not Regress)
 1. **Windows Npcap ARP loopback self-poisoning (`app/enforcers/arp.py`):**
@@ -86,6 +87,14 @@ The work goes in phases; do one phase at a time and stop for the user's check.
    Keep `Cache-Control: no-store` middleware on `/api/*`, `cache: "no-store"` + `?_t=<ts>` on
    `GET /api/state`, `visibilitychange` refresh, and bump `?v=N` on CSS/JS links in `index.html`
    whenever editing static assets.
+
+5. **Never ARP-target a stale IP or a non-unicast MAC (`app/reconciler.py`, `app/discovery.py`,
+   `app/enforcers/arp.py`):** ARP blocking blackholes an *IP* at the gateway, so a blocked offline device
+   whose old DHCP lease now belongs to someone else would cut off the new owner. Discovery clears
+   `last_ip` from stale records when an active device claims it, the reconciler only enforces the sole
+   active claimant of a shared IP, the enforcer drops IPs claimed by multiple MACs, and liveness probes
+   match on MAC (never on IP alone). Broadcast/multicast/null MACs are rejected at the API and in
+   `_is_self_or_gateway` (a spoofed reply to `ff:ff:ff:ff:ff:ff` would take down the whole LAN).
 
 ## Working rules
 - Ask before deviating from what the user asked for in the current phase.

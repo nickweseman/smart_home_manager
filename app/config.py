@@ -34,6 +34,24 @@ def normalize_mac(mac: str | None) -> str:
     return cleaned
 
 
+_HEX_OCTET = frozenset("0123456789abcdef")
+
+
+def is_valid_unicast_mac(mac: str | None) -> bool:
+    """True only for a well-formed, non-null, unicast MAC (safe to target with ARP frames).
+
+    Rejects broadcast/multicast (I/G bit set, e.g. ff:ff:..., 01:00:5e:..., 33:33:...) because
+    sending spoofed ARP replies to those would poison every host on the LAN.
+    """
+    norm = normalize_mac(mac)
+    parts = norm.split(":")
+    if len(parts) != 6 or not all(len(p) == 2 and set(p) <= _HEX_OCTET for p in parts):
+        return False
+    if norm == "00:00:00:00:00:00":
+        return False
+    return not (int(parts[0], 16) & 0x01)
+
+
 def _parse_mac_set(raw: str) -> frozenset[str]:
     macs: set[str] = set()
     for part in raw.split(","):

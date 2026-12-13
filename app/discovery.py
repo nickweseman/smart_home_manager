@@ -515,6 +515,15 @@ def sync_discovered_devices(db: Database, cfg: Settings) -> tuple[int, str]:
                     ),
                 )
 
+            # DHCP reuse: an active device now holds this IP, so any other record still
+            # pointing at it is stale. Clearing it keeps the enforcer from ever
+            # blackholing the new owner on behalf of an old (blocked) device.
+            if dev.active and effective_ip:
+                conn.execute(
+                    "UPDATE devices SET last_ip = '' WHERE last_ip = ? AND mac != ?",
+                    (effective_ip, mac),
+                )
+
         # Mark previously seen devices that did not appear in this scan as inactive
         if discovered_macs:
             placeholders = ",".join("?" for _ in discovered_macs)

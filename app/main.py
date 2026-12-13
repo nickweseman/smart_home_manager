@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,7 +14,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, sta
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.config import Settings, normalize_mac
+from app.config import Settings, is_valid_unicast_mac, normalize_mac
 from app.db import Database, format_utc_iso, log_audit, utc_now_iso
 from app.enforcers import BaseEnforcer, build_enforcer
 from app.reconciler import Reconciler
@@ -30,7 +32,7 @@ logging.basicConfig(
 logger = logging.getLogger("shm.api")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+HHMM_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", re.ASCII)
 
 
 class DeviceCreate(BaseModel):
@@ -104,13 +106,45 @@ def _validate_hhmm(value: str) -> str:
 def _validate_tz(value: str) -> str:
     cleaned = value.strip()
     try:
+        if not cleaned:
+            raise ValueError("empty timezone")
         ZoneInfo(cleaned)
-    except ZoneInfoNotFoundError as exc:
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unknown IANA timezone: {value!r}",
         ) from exc
     return cleaned
+
+
+def _require_name(value: str, what: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail=f"{what} name cannot be blank")
+    return cleaned
+
+
+def _validate_lan_ip(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    try:
+        return str(ipaddress.IPv4Address(cleaned))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid IPv4 address {value!r}"
+        ) from exc
+
+
+def _existing_device_ids(conn, device_ids) -> list[int]:
+    wanted = sorted(set(device_ids))
+    if not wanted:
+        return []
+    placeholders = ",".join("?" for _ in wanted)
+    rows = conn.execute(
+        f"SELECT id FROM devices WHERE id IN ({placeholders})", tuple(wanted)
+    ).fetchall()
+    return sorted(int(r["id"]) for r in rows)
 
 
 def create_app(
@@ -133,7 +167,10 @@ def create_app(
         bearer = ""
         if authorization and authorization.lower().startswith("bearer "):
             bearer = authorization[7:].strip()
-        if bearer == settings.api_token or (token and token == settings.api_token):
+        expected = settings.api_token.encode()
+        if bearer and secrets.compare_digest(bearer.encode(), expected):
+            return
+        if token and secrets.compare_digest(token.encode(), expected):
             return
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API token")
 
@@ -334,8 +371,12 @@ def create_app(
     @app.post("/api/devices", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
     def create_device(payload: DeviceCreate) -> dict:
         mac = normalize_mac(payload.mac)
-        if len(mac.split(":")) != 6:
-            raise HTTPException(status_code=400, detail="Invalid MAC address format")
+        if not is_valid_unicast_mac(mac):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid MAC address (expected a unicast aa:bb:cc:dd:ee:ff address)",
+            )
+        last_ip = _validate_lan_ip(payload.last_ip)
         now_iso = utc_now_iso()
         name = payload.name.strip() or f"Device {mac[-5:].upper()}"
         with db.connect() as conn:
@@ -350,7 +391,7 @@ def create_app(
                 (
                     mac,
                     name,
-                    payload.last_ip.strip(),
+                    last_ip,
                     now_iso,
                     1 if payload.protected else 0,
                     1 if payload.favorite else 0,
@@ -478,7 +519,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail="Group name already exists")
             cur = conn.execute("INSERT INTO groups (name, is_system) VALUES (?, 0)", (name,))
             group_id = int(cur.lastrowid)
-            for dev_id in set(payload.device_ids):
+            for dev_id in _existing_device_ids(conn, payload.device_ids):
                 conn.execute(
                     "INSERT OR IGNORE INTO device_groups (device_id, group_id) VALUES (?, ?)",
                     (dev_id, group_id),
@@ -496,7 +537,9 @@ def create_app(
             if bool(row["is_system"]):
                 raise HTTPException(status_code=400, detail="System group cannot be edited")
 
-            new_name = payload.name.strip() if payload.name is not None else str(row["name"])
+            new_name = (
+                _require_name(payload.name, "Group") if payload.name is not None else str(row["name"])
+            )
             if payload.name is not None:
                 dup = conn.execute(
                     "SELECT id FROM groups WHERE LOWER(name) = LOWER(?) AND id != ?",
@@ -508,7 +551,7 @@ def create_app(
 
             if payload.device_ids is not None:
                 conn.execute("DELETE FROM device_groups WHERE group_id = ?", (group_id,))
-                for dev_id in set(payload.device_ids):
+                for dev_id in _existing_device_ids(conn, payload.device_ids):
                     conn.execute(
                         "INSERT OR IGNORE INTO device_groups (device_id, group_id) VALUES (?, ?)",
                         (dev_id, group_id),
@@ -592,6 +635,7 @@ def create_app(
 
     @app.post("/api/schedules", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
     def create_schedule(payload: ScheduleCreate) -> dict:
+        sched_name = _require_name(payload.name, "Schedule")
         start_local = _validate_hhmm(payload.start_local)
         end_local = _validate_hhmm(payload.end_local)
         tz_name = _validate_tz(payload.tz or settings.timezone)
@@ -608,7 +652,7 @@ def create_app(
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    payload.name.strip(),
+                    sched_name,
                     payload.target_type,
                     payload.target_id,
                     payload.days_mask,
@@ -624,7 +668,7 @@ def create_app(
                 conn,
                 "ui",
                 "schedule_create",
-                f"{payload.name.strip()} ({start_local}-{end_local})",
+                f"{sched_name} ({start_local}-{end_local})",
             )
         _reconcile_sync()
         return {"id": sched_id}
@@ -635,7 +679,9 @@ def create_app(
             row = conn.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Schedule not found")
-            name = payload.name.strip() if payload.name is not None else str(row["name"])
+            name = (
+                _require_name(payload.name, "Schedule") if payload.name is not None else str(row["name"])
+            )
             days_mask = payload.days_mask if payload.days_mask is not None else int(row["days_mask"])
             start_local = (
                 _validate_hhmm(payload.start_local)

@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 
-from app.config import normalize_mac
+from app.config import is_valid_unicast_mac, normalize_mac
 from app.enforcers.base import BaseEnforcer, BlockedTarget
 
 logger = logging.getLogger("shm.enforcer.arp")
@@ -255,6 +255,9 @@ class ArpEnforcer(BaseEnforcer):
         mac = normalize_mac(target.mac)
         if not target.ip or not mac:
             return True
+        # Broadcast/multicast/null destinations would poison every host on the LAN.
+        if not is_valid_unicast_mac(mac):
+            return True
         if target.ip in (self.gateway_ip, self.host_ip):
             return True
         if mac in (self.gateway_mac, self.host_mac, BLACKHOLE_MAC):
@@ -278,7 +281,10 @@ class ArpEnforcer(BaseEnforcer):
                 verbose=False,
             )
             for _, recv in ans:
-                if normalize_mac(recv.hwsrc) == target.mac or str(recv.psrc) == target.ip:
+                # Match on MAC only: if another device has since been leased this IP, its
+                # reply must not mark the (offline) target alive, or we'd unicast-flood the
+                # stale MAC and blackhole the new owner's IP at the gateway.
+                if normalize_mac(recv.hwsrc) == normalize_mac(target.mac):
                     return True
         except Exception as exc:
             self._last_error = str(exc)
@@ -485,6 +491,9 @@ class ArpEnforcer(BaseEnforcer):
     def sync(self, targets: list[BlockedTarget]) -> None:
         """Non-blocking sync: updates desired target set and wakes the ARP worker immediately."""
         safe_targets: dict[str, BlockedTarget] = {}
+        macs_by_ip: dict[str, set[str]] = {}
+        for t in targets:
+            macs_by_ip.setdefault(t.ip.strip(), set()).add(normalize_mac(t.mac))
         for t in targets:
             norm = BlockedTarget(
                 device_id=t.device_id,
@@ -494,6 +503,9 @@ class ArpEnforcer(BaseEnforcer):
             )
             if self._is_self_or_gateway(norm):
                 logger.warning("Refusing to ARP-block protected/self/gateway target: %s", norm)
+                continue
+            if len(macs_by_ip.get(norm.ip, ())) > 1:
+                logger.warning("Refusing to ARP-block %s: IP is claimed by multiple MACs", norm)
                 continue
             safe_targets[norm.mac] = norm
 

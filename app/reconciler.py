@@ -59,6 +59,25 @@ class Reconciler:
             return True
         return False
 
+    @staticmethod
+    def _owns_ip(
+        device_id: int,
+        ip: str,
+        ip_claimants: dict[str, list[int]],
+        active_ids: set[int],
+    ) -> bool:
+        """True if `device_id` is the unambiguous current holder of `ip`.
+
+        ARP blocking targets an IP at the gateway, so poisoning a stale record whose IP has
+        since been leased to another device would cut off the wrong device. When several
+        records share an IP, only the sole *active* claimant is trusted.
+        """
+        claimants = ip_claimants.get(ip, [])
+        if len(claimants) <= 1:
+            return True
+        active_claimants = [c for c in claimants if c in active_ids]
+        return active_claimants == [device_id]
+
     def reconcile_once(self) -> dict[int, ResolvedState]:
         """Compute effective state for all devices, update enforcement_state, and sync Enforcer."""
         now_utc = datetime.now(timezone.utc)
@@ -72,6 +91,13 @@ class Reconciler:
                 int(r["device_id"]): r
                 for r in conn.execute("SELECT * FROM enforcement_state").fetchall()
             }
+            active_ids = {
+                int(r["id"]) for r in conn.execute("SELECT id FROM devices WHERE active = 1")
+            }
+            ip_claimants: dict[str, list[int]] = {}
+            for dev in devices:
+                if dev.last_ip:
+                    ip_claimants.setdefault(dev.last_ip, []).append(dev.id)
 
             targets: list[BlockedTarget] = []
             for dev in devices:
@@ -114,6 +140,15 @@ class Reconciler:
                 )
 
                 if effective_blocked and dev.last_ip:
+                    if not self._owns_ip(dev.id, dev.last_ip, ip_claimants, active_ids):
+                        logger.warning(
+                            "Not enforcing block on %s (%s): IP %s is also claimed by another "
+                            "device (stale DHCP lease?)",
+                            dev.name,
+                            dev.mac,
+                            dev.last_ip,
+                        )
+                        continue
                     targets.append(
                         BlockedTarget(
                             device_id=dev.id,
