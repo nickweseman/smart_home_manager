@@ -160,15 +160,16 @@
             </div>
             ${memberTags}
             <div class="card-actions">
-              <button class="btn btn-sm btn-danger-soft" data-group-action="block" data-group-id="${g.id}" type="button">Pause…</button>
               ${
-                isPaused || g.source === "group_schedule"
-                  ? `<button class="btn btn-sm btn-success-soft" data-group-action="allow" data-group-id="${g.id}" type="button">Allow…</button>`
-                  : ""
+                g.action === "block" && g.source === "group_manual"
+                  ? `<button class="btn btn-sm btn-success-soft" data-group-action="clear" data-group-id="${g.id}" type="button">Unpause</button>`
+                  : g.action === "block" && g.source === "group_schedule"
+                  ? `<button class="btn btn-sm btn-success-soft" data-group-action="allow" data-group-id="${g.id}" type="button">Allow Override…</button>`
+                  : `<button class="btn btn-sm btn-danger-soft" data-group-action="block" data-group-id="${g.id}" type="button">Pause…</button>`
               }
               ${
-                g.has_manual_override
-                  ? `<button class="btn btn-sm btn-ghost" data-group-action="clear" data-group-id="${g.id}" type="button">Clear</button>`
+                g.action === "allow" && g.has_manual_override
+                  ? `<button class="btn btn-sm btn-ghost" data-group-action="clear" data-group-id="${g.id}" type="button">End Override</button>`
                   : ""
               }
               ${
@@ -198,6 +199,36 @@
       .map((gid) => `<span class="badge badge-muted">${esc(groupMap.get(gid) || "#" + gid)}</span>`)
       .join("");
     const unassignedTag = d.unassigned ? `<span class="badge badge-dry">Unassigned</span>` : "";
+
+    const groupsById = new Map((state.data.groups || []).map((g) => [g.id, g]));
+    const systemBlocking = (state.data.groups || []).some(
+      (g) => g.is_system && g.action === "block"
+    );
+    const blockedByAnyGroup =
+      systemBlocking ||
+      d.group_ids.some((gid) => {
+        const g = groupsById.get(gid);
+        return g && g.action === "block";
+      });
+
+    let deviceActionBtns = "";
+    if (!d.protected) {
+      if (!d.blocked) {
+        deviceActionBtns += `<button class="btn btn-sm btn-danger-soft" data-device-action="block" data-device-id="${d.id}" type="button">Pause…</button>`;
+        if (d.has_manual_override) {
+          deviceActionBtns += `<button class="btn btn-sm btn-ghost" data-device-action="clear" data-device-id="${d.id}" type="button">${
+            blockedByAnyGroup ? "Re-pause (Group)" : "Clear Override"
+          }</button>`;
+        }
+      } else if (d.source === "device_manual" && !blockedByAnyGroup) {
+        deviceActionBtns += `<button class="btn btn-sm btn-success-soft" data-device-action="clear" data-device-id="${d.id}" type="button">Unpause</button>`;
+      } else {
+        deviceActionBtns += `<button class="btn btn-sm btn-success-soft" data-device-action="allow" data-device-id="${d.id}" type="button">Allow…</button>`;
+        if (d.has_manual_override) {
+          deviceActionBtns += `<button class="btn btn-sm btn-ghost" data-device-action="clear" data-device-id="${d.id}" type="button">Clear Override</button>`;
+        }
+      }
+    }
 
     return `
       <div class="card ${d.blocked ? "is-blocked" : ""}">
@@ -230,26 +261,7 @@
             : ""
         }
         <div class="card-actions">
-          ${
-            !d.protected && !d.blocked
-              ? `<button class="btn btn-sm btn-danger-soft" data-device-action="block" data-device-id="${d.id}" type="button">Pause…</button>`
-              : ""
-          }
-          ${
-            !d.protected && d.blocked
-              ? `<button class="btn btn-sm btn-success-soft" data-device-action="allow" data-device-id="${d.id}" type="button">Allow…</button>`
-              : ""
-          }
-          ${
-            !d.protected && d.blocked && d.source !== "device_manual"
-              ? `<button class="btn btn-sm btn-danger-soft" data-device-action="block" data-device-id="${d.id}" type="button">Pin Pause…</button>`
-              : ""
-          }
-          ${
-            d.has_manual_override
-              ? `<button class="btn btn-sm btn-ghost" data-device-action="clear" data-device-id="${d.id}" type="button">Clear Override</button>`
-              : ""
-          }
+          ${deviceActionBtns}
           <button class="btn btn-sm btn-ghost" data-device-edit="${d.id}" type="button">Edit</button>
         </div>
       </div>
