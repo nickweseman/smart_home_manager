@@ -6,8 +6,9 @@ A self-hosted, phone-first LAN device & group pause controller (PWA) built to re
 AT&T Smart Home Manager forces every device into a single rigid group — a device cannot exist both inside and outside a group, or belong to multiple groups. Smart Home Manager decouples **devices**, **groups**, and **pause rules** in SQLite so you can:
 
 - Assign any device to **0, 1, or multiple** groups on demand.
+- Pin key devices as **Favorite Devices** right below your groups on the **Groups** tab for fast individual pause/allow overrides.
 - Pause a single device inside an active group without removing it from the group.
-- Pause a whole group while keeping one specific device online (individual override/exemption).
+- Pause a whole group while keeping one specific device online (`Allow…` override, plus 1-tap `Re-pause (Group)` when done).
 - Set timed pauses (`15m`, `30m`, `1h`, `2h`, custom) and recurring local-time schedules (including overnight bedtime schedules with DST support).
 - Control everything from your iPhone at home or remotely via **Tailscale** + iOS Home Screen PWA + **iOS Shortcuts / Siri**.
 
@@ -68,6 +69,7 @@ From an **Administrator** PowerShell in the project folder (stop any manual `uvi
 .\scripts\install_service.ps1 -StartNow
 ```
 This registers a `SmartHomeManager` Scheduled Task running as `NT AUTHORITY\SYSTEM` at boot (with no 72-hour timeout and automatic restart on failure), writing logs to `smart_home_manager.log` (git-ignored).
+- Restart anytime: right-click **`SmartHomeManager`** → **Run** in Task Scheduler (the launcher cleanly stops the old server process and starts a fresh one).
 - Check logs: `Get-Content smart_home_manager.log -Tail 30 -Wait`
 - Remove service: `.\scripts\uninstall_service.ps1`
 - *(OneDrive tip: right-click the project folder in Explorer and choose **Always keep on this device** so `.venv` is never dehydrated.)*

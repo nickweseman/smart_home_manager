@@ -4,8 +4,8 @@ Smart Home Manager: a self-hosted, phone-first LAN device & group pause controll
 replace the AT&T Smart Home Manager iOS app on an AT&T Fiber **BGW320-500** with **$0 additional hardware**.
 
 Single FastAPI + SQLite process running natively on an always-on Windows PC on the home LAN, with a
-pluggable `BaseEnforcer` backend (starting with ARP blackholing via Npcap + Scapy, read-only BGW320
-`devices.ha` discovery, and Tailscale remote access). No frontend build step.
+pluggable `BaseEnforcer` backend (ARP blackholing via Npcap + Scapy, read-only BGW320 `devices.ha`
+discovery, Windows Startup scheduled task, and Tailscale remote access). No frontend build step.
 
 The work goes in phases; do one phase at a time and stop for the user's check.
 
@@ -17,62 +17,99 @@ The work goes in phases; do one phase at a time and stop for the user's check.
      the BGW320 + AP-mode mesh: streaming stopped cleanly once buffer drained and recovered nearly
      immediately on `Ctrl+C`.
 - **Phase 1 (core webapp, SQLite, reconciler, ARP enforcer, mobile PWA):** **DONE & VERIFIED.**
-  - Live group/device pause, Favorite Devices on Groups tab, OUI vendor naming, smart sorting,
-    and device deletion verified on live LAN with `SHM_ENFORCER=arp`.
-- **Phase 2 (remote access & Windows service):** **IN PROGRESS** — Windows Task Scheduler startup
-  scripts (`scripts/install_service.ps1`, `scripts/uninstall_service.ps1`, `scripts/run_server.ps1`)
-  and PWA icon/docs added; ready for Tailscale (`tailscale serve --bg 8000`), iOS Home Screen PWA
-  (+ optional iOS Shortcuts), and service installation verification.
+  - Live group/device pause, Favorite Devices on Groups tab, split searchable Group Members &
+    Favorites pickers with member chips, simplified `Unpause` / `Allow…` / `Re-pause (Group)` buttons,
+    offline Scapy OUI vendor naming, smart device sorting (`Active / With IP` default), and device
+    deletion verified on live LAN with `SHM_ENFORCER=arp`.
+- **Phase 2 (remote access & always-on Windows service):** **DONE & VERIFIED.**
+  - Rerunnable Windows Task Scheduler startup task (`SmartHomeManager` as `NT AUTHORITY\SYSTEM`,
+    no 72h timeout, self-replacing on rerun via Task Scheduler → Run).
+  - Tailscale Serve (`tailscale serve --bg 8000`) verified over cellular 5G from iPhone with live
+    UI updates and PWA Home Screen icon.
+  - Hardened against Windows Npcap ARP loopback self-poisoning, offline unknown-unicast switch
+    flooding, PowerShell 5.1 stderr termination, and iOS WebKit `/api/state` caching.
 - **Fallback (no longer needed unless edge cases appear):** `app/enforcers/bgw_packetfilter.py`
   behind `BaseEnforcer` remains an option without touching the DB schema, resolver, API, or UI.
 
 ## Layout
-- `app/main.py`: FastAPI REST API, lifespan startup/shutdown, iOS Shortcuts endpoints, static PWA mount.
+- `app/main.py`: FastAPI REST API, lifespan startup/shutdown, `Cache-Control: no-store` middleware
+  for `/api/*`, iOS Shortcuts endpoints, static PWA mount.
 - `app/config.py`: `.env` + environment variable settings (`SHM_*`), MAC normalization.
-- `app/db.py`: SQLite schema initialization, UTC timestamp helpers, audit logging, built-in `Everyone` group.
-- `app/resolver.py`: Pure precedence & schedule engine (`resolve_all_devices`, `is_schedule_active`).
-- `app/discovery.py`: Read-only AT&T BGW320 `http://192.168.1.254/cgi-bin/devices.ha` parser + local
-  OS ARP cache fallback + auto-protection of gateway and host PC.
+- `app/db.py`: SQLite schema initialization, idempotent column migrations (`favorite`, `vendor`),
+  UTC timestamp helpers, audit logging, built-in `Everyone` group.
+- `app/resolver.py`: Pure precedence & schedule engine (`resolve_all_devices`, `resolve_groups`,
+  `is_schedule_active`).
+- `app/discovery.py`: Read-only AT&T BGW320 `http://192.168.1.254/cgi-bin/devices.ha` parser (10s
+  timeout), local OS ARP cache fallback, offline Scapy OUI vendor enrichment + randomized MAC
+  detection, connection-type cleanup, and auto-protection of gateway & all host PC NICs (`getmac` + Scapy).
 - `app/reconciler.py`: Periodic (15s) + on-demand reconciler syncing desired DB state → `enforcement_state`
   and the active `BaseEnforcer`.
 - `app/enforcers/`:
   - `base.py`: `BaseEnforcer` abstract interface & `BlockedTarget` dataclass.
   - `noop.py`: Safe dry-run enforcer (default `SHM_ENFORCER=noop`).
-  - `arp.py`: Native Windows Scapy + Npcap bidirectional ARP blackhole enforcer + reactive ARP sniffer
-    + restoration packets on unblock/shutdown.
-- `app/static/`: Zero-build-step phone-first PWA (`index.html`, `manifest.webmanifest`, `css/app.css`, `js/app.js`).
+  - `arp.py`: Native Windows Scapy + Npcap bidirectional ARP blackhole enforcer (`BLACKHOLE_MAC`,
+    static active-store Windows gateway ARP pinning via `netsh`, L2 liveness probing so offline MACs
+    are never flooded, reactive ARP sniffer, non-blocking `sync()`, and ARP restoration on unblock/shutdown).
+- `app/static/`: Zero-build-step phone-first PWA (`index.html`, `manifest.webmanifest`, `icon.svg`,
+  `css/app.css`, `js/app.js`).
 - `scripts/`:
   - `discover_bgw.py`: Standalone read-only discovery check against `192.168.1.254/cgi-bin/devices.ha`.
   - `test_arp_block.py`: Standalone 5-minute single-device ARP smoke test with clean ARP restoration.
-  - `run_server.ps1`: Log-rotating uvicorn launcher used by Task Scheduler.
+  - `run_server.ps1`: Self-replacing, log-rotating unbuffered uvicorn launcher used by Task Scheduler.
   - `install_service.ps1` / `uninstall_service.ps1`: Register/remove the `SmartHomeManager` Windows
     Startup scheduled task (`NT AUTHORITY\SYSTEM`, highest privileges, no 72h timeout).
 - `docs/data-model.md`: SQLite schema, precedence rules, overnight schedule math, and API contract.
   **Read it before touching data or resolver logic.**
-- `tests/test_resolver.py`: `pytest` unit tests for precedence, overrides, schedules, DST, and BGW HTML parsing.
+- `tests/`: `test_resolver.py` (precedence, overrides, schedules, DST, BGW HTML & vendor helpers,
+  `ArpEnforcer` blackhole/guard tests) and `test_api.py` (end-to-end API, favorites, delete, legacy
+  DB migration, shortcuts, panic, auth, and `no-store` cache headers).
+
+## Critical Hard-Won Gotchas (Do Not Regress)
+1. **Windows Npcap ARP loopback self-poisoning (`app/enforcers/arp.py`):**
+   Npcap-injected spoofed ARP replies (`192.168.1.254 -> ...`) loop back into the Host PC's own
+   Windows TCP/IP stack and overwrite Windows' gateway ARP entry unless `192.168.1.254 -> <gateway_mac>`
+   is pinned as a static (`store=active`) neighbor on startup (`_pin_gateway_arp`). Never remove this,
+   and always use `BLACKHOLE_MAC` (`02:53:48:4d:00:01`) rather than `host_mac` in spoofed ARP frames.
+2. **Never flood offline MACs (`app/enforcers/arp.py`):**
+   Sending `to_target` frames to offline MACs absent from the switch CAM table causes unknown-unicast
+   flooding across the LAN. Only poison targets confirmed alive via harmless ARP `who-has` probes or
+   caught waking up by the reactive ARP sniffer. Keep `sync()` non-blocking so HTTP responses return
+   immediately over Tailscale.
+3. **PowerShell 5.1 Task Scheduler quirks (`scripts/install_service.ps1`, `scripts/run_server.ps1`):**
+   - `New-ScheduledTaskSettingsSet` in PS 5.1 does not accept `StopExisting`; use `-MultipleInstances Parallel`
+     and let `run_server.ps1` kill any prior `app.main:app` / `run_server.ps1` processes so clicking
+     **Run** in Task Scheduler cleanly restarts the server.
+   - `uvicorn` logs `INFO` to `stderr`; under `$ErrorActionPreference = "Stop"`, PS 5.1 turns redirected
+     native `stderr` into a terminating error. Keep `$ErrorActionPreference = "Continue"`, `python -u`,
+     and `2>&1 | ForEach-Object { Add-Content ... }` in `run_server.ps1`.
+4. **iOS WebKit caching (`app/main.py`, `app/static/js/app.js`):**
+   Keep `Cache-Control: no-store` middleware on `/api/*`, `cache: "no-store"` + `?_t=<ts>` on
+   `GET /api/state`, `visibilitychange` refresh, and bump `?v=N` on CSS/JS links in `index.html`
+   whenever editing static assets.
 
 ## Working rules
 - Ask before deviating from what the user asked for in the current phase.
 - **Public repo safety.** Remote `origin` → https://github.com/nickweseman/smart_home_manager (PUBLIC repo).
-  NEVER commit `.env`, `*.db`, real household MAC addresses, device names, IPs, Tailscale hostnames,
-  or the BGW320 Device Access Code.
-- **Network safety.** Never remove self-lockout guards: the BGW320 gateway, the host PC, and any
-  device with `protected = 1` must NEVER be passed to an enforcer. Always provide and preserve the
-  `POST /api/panic/release-all` escape hatch.
+  NEVER commit `.env`, `*.db`, `*.log`, real household MAC addresses, device names, SSIDs, IPs,
+  Tailscale hostnames, or the BGW320 Device Access Code.
+- **Network safety.** Never remove self-lockout guards: the BGW320 gateway, all host PC NICs, and any
+  device with `protected = 1` must NEVER be passed to an enforcer. Always preserve `POST /api/panic/release-all`.
 - **Frontend hygiene.** Plain HTML/CSS/JS with no build step. All user- or router-supplied text
   interpolated into HTML must pass through `esc()`.
-- **Testing.** Run `pytest` before calling work done. Add unit tests for any new resolver, parser,
-  or API logic.
+- **Testing.** Run `.\.venv\Scripts\pytest.exe` before calling work done. Add unit tests for any new
+  resolver, parser, enforcer, or API logic.
 - **Git:** branch `master` (user prefers `master` over `main`), remote `origin` →
   https://github.com/nickweseman/smart_home_manager. Commit and push finished, tested work.
 
 ## Environment
-- Windows 11 always-on PC (wired Ethernet to BGW320-500 strongly recommended for ARP enforcement).
-- Run natively on Windows with Python 3.11+ and **Npcap** (installed with *WinPcap API-compatible Mode*).
-  Do NOT run `ArpEnforcer` inside WSL2 or Docker Desktop — neither has raw L2 Ethernet access to the LAN.
+- Windows 11 always-on PC, wired Ethernet to BGW320-500 (Wi-Fi disabled on host PC; mesh runs in AP mode).
+- Native Windows Python 3.12 (`C:\programs\Python\Python312\python.exe`; WindowsApps `python.exe` stub
+  shadows `python` in PATH — always invoke `.\.venv\Scripts\python.exe` / `.\.venv\Scripts\pytest.exe`)
+  and **Npcap** (installed with *WinPcap API-compatible Mode*). Do NOT run `ArpEnforcer` inside WSL2 or Docker.
 - Keep Windows IP forwarding **disabled** (default on Windows) so poisoned packets are dropped.
 - Shells: Claude Code runs Git Bash; Windows PowerShell 5.1 has no `&&` (use `;`).
-- `python -m venv .venv`; `.\.venv\Scripts\Activate.ps1`; `pip install -r requirements.txt`; `pytest`.
+- Restarting the live service after code edits: right-click **`SmartHomeManager`** → **Run** in
+  Task Scheduler (or `Start-ScheduledTask -TaskName SmartHomeManager` in Admin PowerShell).
 
 ## Decided: do not raise again
 - **No hardware purchases** (no third-party router, no Raspberry Pi). Stay on AT&T BGW320-500 + existing always-on PC.
@@ -80,5 +117,5 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   turns PC reboots into whole-house DNS/DHCP outages).
 - **No AT&T Smart Home Manager cloud API reverse-engineering** (brittle, MFA/ToS issues, enforces AT&T's 1-group model).
 - **Enforcement order of preference:** ARP blackholing first (fail-open, instant cutoff); fall back to
-  BGW320 `packetfilter.ha` adapter only if ARP proves flaky on BGW320 Wi-Fi.
-- **Remote access:** Tailscale (`tailscale serve`) over Cloudflare Tunnel so no public URL is exposed.
+  BGW320 `packetfilter.ha` adapter only if ARP proves flaky.
+- **Remote access:** Tailscale (`tailscale serve --bg 8000`) over Cloudflare Tunnel so no public URL is exposed.

@@ -64,7 +64,11 @@ Evaluated independently for each device at `now_utc`:
 5. **Default:** Allowed.
 
 ## REST API & iOS Shortcuts Endpoints
-- `GET /api/state` — Full snapshot (devices with effective state + group IDs, groups with effective state, schedules, enforcer status, recent audit log).
+All `/api/*` responses include `Cache-Control: no-store, no-cache, must-revalidate, max-age=0` so iOS Safari/Edge never serve stale state.
+
+- `GET /api/state` — Full snapshot (devices with effective state, `vendor`, `favorite`, + group IDs; groups with effective state + member IDs; schedules; enforcer status; recent audit log).
+- `POST /api/devices` / `PATCH /api/devices/{id}` / `DELETE /api/devices/{id}` — Add, edit (`name`, `protected`, `favorite`, `group_ids`), or remove non-protected devices.
+- `PUT /api/favorites` — Bulk-update favorite devices pinned on the Groups tab (`{"device_ids": [...]}`).
 - `POST /api/devices/{id}/rule` — Body `{"action": "block"|"allow", "duration_minutes": 60 | null}` (or `DELETE /api/devices/{id}/rules` to clear manual overrides).
 - `POST /api/groups/{id}/rule` — Body `{"action": "block"|"allow", "duration_minutes": 60 | null}` (or `DELETE /api/groups/{id}/rules` to clear manual overrides).
 - `POST /api/shortcuts/group/{group_name}/{action}?minutes=30` — Name-based endpoint tailored for one-tap iOS Shortcuts / Siri (`action` = `block`, `allow`, or `clear`).
