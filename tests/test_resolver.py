@@ -284,3 +284,41 @@ def test_vendor_and_friendly_name_helpers():
         pick_friendly_name("unknown02112233eeff", "Private MAC", "02:11:22:33:ee:ff", "", "192.168.1.254", False)
         == "Private Device (EE:FF)"
     )
+
+
+def test_arp_enforcer_uses_blackhole_mac_and_guards_host_and_gateway():
+    from app.enforcers.arp import BLACKHOLE_MAC, ArpEnforcer
+    from app.enforcers.base import BlockedTarget
+
+    enf = ArpEnforcer(gateway_ip="192.168.1.254")
+    enf.gateway_mac = "00:11:22:33:44:01"
+    enf.host_ip = "192.168.1.10"
+    enf.host_mac = "00:11:22:33:44:02"
+    enf._resolved_iface = "eth0"
+
+    assert enf._is_self_or_gateway(BlockedTarget(1, "00:11:22:33:44:01", "192.168.1.254")) is True
+    assert enf._is_self_or_gateway(BlockedTarget(2, "00:11:22:33:44:02", "192.168.1.10")) is True
+    assert enf._is_self_or_gateway(BlockedTarget(3, BLACKHOLE_MAC, "192.168.1.99")) is True
+    assert enf._is_self_or_gateway(BlockedTarget(4, "00:11:22:33:44:99", "192.168.1.99")) is False
+
+    sent = []
+
+    class FakeLayer:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def __truediv__(self, other):
+            return (self.kwargs, other.kwargs)
+
+    enf._scapy = {
+        "Ether": lambda **kw: FakeLayer(**kw),
+        "ARP": lambda **kw: FakeLayer(**kw),
+        "sendp": lambda pkts, **kw: sent.extend(pkts),
+    }
+
+    enf._poison_target(BlockedTarget(4, "00:11:22:33:44:99", "192.168.1.99", "Test"))
+    assert len(sent) == 2
+    for eth_kw, arp_kw in sent:
+        assert eth_kw["src"] == BLACKHOLE_MAC
+        assert arp_kw["hwsrc"] == BLACKHOLE_MAC
+        assert arp_kw["hwsrc"] != enf.host_mac
