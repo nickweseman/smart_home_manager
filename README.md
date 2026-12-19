@@ -10,7 +10,7 @@ AT&T Smart Home Manager forces every device into a single rigid group — a devi
 - Pause a single device inside an active group without removing it from the group.
 - Pause a whole group while keeping one specific device online (`Allow…` override, plus 1-tap `Re-pause (Group)` when done).
 - Set timed pauses (`15m`, `30m`, `1h`, `2h`, custom) and recurring local-time schedules (including overnight bedtime schedules with DST support).
-- Control everything from your iPhone at home or remotely via **Tailscale** + iOS Home Screen PWA + **iOS Shortcuts / Siri**.
+- Control everything from your iPhone or PC browser at home or remotely via **Cloudflare Tunnel + Cloudflare Access** (custom domain with HTTPS + One-Time PIN login) and/or **Tailscale** as a private break-glass backup.
 
 ## Architecture
 - **Single Process:** FastAPI + SQLite + background reconciler running natively on an always-on Windows PC (wired Ethernet to the BGW320-500 recommended).
@@ -62,36 +62,36 @@ Open `http://127.0.0.1:8000` in your browser, mark your own phone(s) as **Protec
 
 When ready for live enforcement, set `SHM_ENFORCER=arp` in `.env` and run from an **Administrator** terminal (keep Windows IP forwarding disabled — the Windows default).
 
-### 5. Phase 2 — Always-On Windows Service & Remote Access (Tailscale)
+### 5. Always-On Windows Service & Remote Access
 
 #### A. Run Automatically at Windows Startup (No Terminal Window)
 From an **Administrator** PowerShell in the project folder (stop any manual `uvicorn` window first):
 ```powershell
 .\scripts\install_service.ps1 -StartNow
 ```
-This registers a `SmartHomeManager` Scheduled Task running as `NT AUTHORITY\SYSTEM` at boot (with no 72-hour timeout and automatic restart on failure), writing logs to `smart_home_manager.log` (git-ignored).
+This registers a `SmartHomeManager` Scheduled Task running as `NT AUTHORITY\SYSTEM` at boot (bound to `127.0.0.1:8000` loopback-only by default, with no 72-hour timeout and automatic restart on failure), writing logs to `smart_home_manager.log` (git-ignored).
 - Restart anytime: right-click **`SmartHomeManager`** → **Run** in Task Scheduler (the launcher cleanly stops the old server process and starts a fresh one).
 - Check logs: `Get-Content smart_home_manager.log -Tail 30 -Wait`
 - Remove service: `.\scripts\uninstall_service.ps1`
 - *(OneDrive tip: right-click the project folder in Explorer and choose **Always keep on this device** so `.venv` is never dehydrated.)*
 
-#### B. Private Remote Access via Tailscale (Zero Open Ports)
+#### B. Remote Access via Cloudflare Tunnel + Cloudflare Access (Recommended)
+Serves the local Windows app on a custom domain with edge HTTPS while keeping the app on your LAN PC (zero open router ports) and blocking all unauthenticated traffic at Cloudflare's edge:
+1. **Create the Cloudflare Access Application FIRST** (before adding the tunnel route so there is zero unauthenticated window):
+   - In Cloudflare One (*Integrations → Identity providers*), ensure **One-time PIN** is enabled.
+   - Under *Access controls → Applications*, create a **Self-hosted** application covering the entire custom domain (leave Path blank so `/` and all `/api/*`, including `/api/health`, are protected).
+   - Add a single `Allow` policy for your household email(s), select **One-time PIN** as the login method (most reliable inside an iOS standalone Home Screen PWA), and set **Session Duration** to `1 month`.
+2. **Add a Tunnel Route** (*Networking → Tunnels → your PC's `cloudflared` tunnel → Routes*):
+   - Point the custom domain to `http://127.0.0.1:8000`.
+3. **Verify** that unauthenticated requests to `/` and `/api/health` return `302` to Cloudflare Access, then open the custom domain in Safari on your iPhone, sign in with OTP, and tap **Share → Add to Home Screen** (and sign in once inside the standalone PWA).
+
+#### C. Private Break-Glass Backup via Tailscale Serve (Zero Open Ports)
 1. Install [Tailscale](https://tailscale.com/download) on this Windows PC and on your iPhone, and sign into the same account on both.
 2. On the Windows PC, run once:
    ```powershell
    tailscale serve --bg 8000
    ```
-   *(If prompted to enable HTTPS / Serve in your Tailscale Admin Console, click the link Tailscale prints to enable it once — after that, `--bg` persists automatically across reboots.)*
-3. Open the `https://<pc-name>.<your-tailnet>.ts.net` URL in Safari on your iPhone (works both on home Wi-Fi and cellular/5G) and tap **Share → Add to Home Screen**.
-
-#### C. Optional iOS Shortcuts / Siri
-Create an Apple Shortcut with a **Get Contents of URL** action (`Method: POST`) pointing to your Tailscale HTTPS URL:
-- Pause Kids: `POST https://<your-ts-url>/api/shortcuts/group/Kids/block`
-- Unpause Kids: `POST https://<your-ts-url>/api/shortcuts/group/Kids/clear`
-- Allow one device for 30 min: `POST https://<your-ts-url>/api/shortcuts/device/Switch/allow?minutes=30`
-- Panic release all: `POST https://<your-ts-url>/api/panic/release-all`
-
-*(If you set `SHM_API_TOKEN` in `.env`, add header `Authorization: Bearer <token>` or `?token=<token>`.)*
+   *(If prompted to enable HTTPS / Serve in your Tailscale Admin Console, click the link Tailscale prints to enable it once — after that, `--bg` persists automatically across reboots and proxies over `127.0.0.1:8000`.)*
 
 ### 6. Run Tests
 ```powershell

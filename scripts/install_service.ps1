@@ -9,7 +9,7 @@
 #>
 param(
     [string]$TaskName = "SmartHomeManager",
-    [string]$BindHost = "0.0.0.0",
+    [string]$BindHost = "127.0.0.1",
     [int]$Port = 8000,
     [switch]$StartNow
 )
@@ -56,7 +56,24 @@ Register-ScheduledTask `
     -Description "Smart Home Manager LAN device & group pause controller (FastAPI + ARP enforcer)." `
     -Force | Out-Null
 
-Write-Host "Installed scheduled task '$TaskName' (runs at startup as SYSTEM, no timeout)." -ForegroundColor Green
+# Set Author to _Nick in valid Task Scheduler XSD order (after <Date>, before <Description>)
+$xml = [xml](Export-ScheduledTask -TaskName $TaskName)
+$regInfo = $xml.Task.RegistrationInfo
+$ns = $xml.DocumentElement.NamespaceURI
+$authorNode = $regInfo.SelectSingleNode("*[local-name()='Author']")
+if ($null -eq $authorNode) {
+    $authorNode = $xml.CreateElement("Author", $ns)
+    $descNode = $regInfo.SelectSingleNode("*[local-name()='Description']")
+    if ($null -ne $descNode) {
+        $regInfo.InsertBefore($authorNode, $descNode) | Out-Null
+    } else {
+        $regInfo.AppendChild($authorNode) | Out-Null
+    }
+}
+$authorNode.InnerText = "_Nick"
+Register-ScheduledTask -TaskName $TaskName -Xml $xml.OuterXml -Force | Out-Null
+
+Write-Host "Installed scheduled task '$TaskName' (runs at startup as SYSTEM, bound to ${BindHost}:${Port}, Author=_Nick, no timeout)." -ForegroundColor Green
 
 if ($StartNow) {
     Write-Host "Starting '$TaskName' now..."

@@ -31,9 +31,20 @@
   async function api(path, options = {}) {
     const res = await fetch(path, {
       cache: "no-store",
+      redirect: "manual",
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
     });
+    // Reload the PWA if an upstream auth proxy (e.g. Cloudflare Access) redirects an expired session
+    if (res.type === "opaqueredirect") {
+      window.location.reload();
+      throw new Error("Session expired — reloading to sign in…");
+    }
+    const contentType = res.headers.get("content-type") || "";
+    if (contentType.includes("text/html")) {
+      window.location.reload();
+      throw new Error("Session expired — reloading to sign in…");
+    }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {

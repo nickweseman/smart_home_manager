@@ -5,7 +5,8 @@ replace the AT&T Smart Home Manager iOS app on an AT&T Fiber **BGW320-500** with
 
 Single FastAPI + SQLite process running natively on an always-on Windows PC on the home LAN, with a
 pluggable `BaseEnforcer` backend (ARP blackholing via Npcap + Scapy, read-only BGW320 `devices.ha`
-discovery, Windows Startup scheduled task, and Tailscale remote access). No frontend build step.
+discovery, Windows Startup scheduled task bound to `127.0.0.1:8000`, Cloudflare Tunnel + Access on
+the custom domain, and Tailscale Serve as private break-glass backup). No frontend build step.
 
 The work goes in phases; do one phase at a time and stop for the user's check.
 
@@ -42,6 +43,23 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   - The ARP sniffer follows a paused device to a new IP immediately and records it (audit `ip_change`).
   - `SHM_ARP_INTERVAL` default lowered 1.5 s → 0.5 s (gotcha #7).
   - Verified on the live LAN: a streaming box is cut off both on Wi-Fi and wired directly into the BGW320.
+- **Phase 3 (custom domain via Cloudflare Tunnel + Access, 2026-12-19):** **DONE & VERIFIED LIVE.**
+  - Reused the PC's existing `Cloudflared` Windows service (`LocalSystem`, `Automatic`) with a
+    Published application route for the custom domain → `http://127.0.0.1:8000`.
+  - Created the Self-hosted Cloudflare Access Application **before** the route (zero unauthenticated
+    window), covering the entire custom domain including `/api/health` (no path bypasses). Single
+    `Allow` policy for household email with **One-time PIN** IdP explicitly enabled under
+    *Integrations → Identity providers* (required so iPhone standalone PWA stays in-app instead of
+    bouncing to Cloudflare dashboard login), **1-month** session, webapp only (no Service Token /
+    no iOS Shortcuts).
+  - Hardened `scripts/install_service.ps1` and `scripts/run_server.ps1` to bind `127.0.0.1:8000`
+    by default (loopback-only, closing direct LAN port 8000 access; Task Scheduler `Author = _Nick`).
+  - Hardened `app/static/js/app.js` (`redirect: "manual"` + auto-reload on `opaqueredirect` or
+    `text/html` when an Access session expires) and bumped `index.html` to `?v=4`.
+  - Verified live: unauthenticated `302` on `/`, `/api/health`, `/api/state`; PC browser + iPhone
+    standalone PWA OTP sign-in; LAN pause test and cellular 5G (Wi-Fi off, Tailscale VPN off)
+    remote pause/unpause enforcement and recovery.
+  - Tailscale Serve remains enabled on `127.0.0.1:8000` as a private break-glass backup.
 - **No phase is in progress.** The next session starts fresh and should ask the user what to do next.
   Candidate follow-ups are listed under "Open follow-ups" below; do not start them unasked.
 - **Fallback (not built; only if ARP fails again):** `app/enforcers/bgw_packetfilter.py`
@@ -174,7 +192,8 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 - Ask before deviating from what the user asked for in the current phase.
 - **Public repo safety.** Remote `origin` → https://github.com/nickweseman/smart_home_manager (PUBLIC repo).
   NEVER commit `.env`, `*.db`, `*.log`, real household MAC addresses, device names, SSIDs, IPs,
-  Tailscale hostnames, or the BGW320 Device Access Code.
+  Tailscale hostnames, the custom domain hostname, Cloudflare Access details/service tokens, or the
+  BGW320 Device Access Code. Write "the custom domain" in repo docs.
 - **Network safety.** Never remove self-lockout guards: the BGW320 gateway, all host PC NICs, and any
   device with `protected = 1` must NEVER be passed to an enforcer. Always preserve `POST /api/panic/release-all`.
 - **Frontend hygiene.** Plain HTML/CSS/JS with no build step. All user- or router-supplied text
@@ -206,4 +225,7 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 - **No AT&T Smart Home Manager cloud API reverse-engineering** (brittle, MFA/ToS issues, enforces AT&T's 1-group model).
 - **Enforcement order of preference:** ARP blackholing first (fail-open, instant cutoff); fall back to
   BGW320 `packetfilter.ha` adapter only if ARP proves flaky.
-- **Remote access:** Tailscale (`tailscale serve --bg 8000`) over Cloudflare Tunnel so no public URL is exposed.
+- **Remote access:** Cloudflare Tunnel + Cloudflare Access on the custom domain (single household
+  email OTP `Allow` policy, 1-month session; webapp only, no Service Token), keeping Tailscale
+  Serve as a private break-glass backup. The app stays natively on the always-on Windows PC (never
+  Cloudflare Pages/cloud).
