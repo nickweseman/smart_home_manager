@@ -7,6 +7,7 @@ import re
 import subprocess
 import threading
 import time
+from dataclasses import replace
 
 from app.config import is_valid_unicast_mac, normalize_mac
 from app.enforcers.base import BaseEnforcer, BlockedTarget
@@ -19,9 +20,22 @@ _MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
 # is NEVER associated with the gateway IP (192.168.1.254) on the BGW320/switch.
 BLACKHOLE_MAC = "02:53:48:4d:00:01"
 
+# Liveness: a paused device counts as online (poison both sides) until it misses
+# MISSES_BEFORE_OFFLINE probes in a row. A single late reply from a dozing Wi-Fi tablet
+# used to drop the block for minutes at a time, which is what let kids keep streaming.
 ALIVE_TTL_SECONDS = 90.0
-OFFLINE_PROBE_INTERVAL = 15.0
-ALIVE_REPROBE_INTERVAL = 45.0
+ALIVE_REPROBE_INTERVAL = 20.0
+PROBE_RETRY_INTERVAL = 5.0
+OFFLINE_PROBE_INTERVAL = 10.0
+MISSES_BEFORE_OFFLINE = 3
+PROBE_TIMEOUT = 1.0
+# After a device stops answering, keep poisoning the router's entry for it (frames go only
+# to the gateway's MAC, so nothing floods) so it can't quietly resume when it wakes up.
+GATEWAY_GRACE_SECONDS = 300.0
+# When a device is first seen online, re-poison quickly for a few seconds to win the race
+# against its own and the router's ARP refreshes (Linux ignores replies within 1 s locktime).
+BURST_SECONDS = 3.0
+BURST_INTERVAL = 0.15
 
 
 def lookup_arp_table_mac(ip: str) -> str:
@@ -78,12 +92,17 @@ class ArpEnforcer(BaseEnforcer):
         self._poisoned_macs: set[str] = set()
         self._pending_restore: list[BlockedTarget] = []
         self._last_poison_at: dict[str, float] = {}
+        self._missed_probes: dict[str, int] = {}
+        self._grace_until: dict[str, float] = {}
+        self._burst_until: dict[str, float] = {}
         # mac -> (old_ip, new_ip): IP changes seen by the sniffer before discovery catches up
         self._ip_overrides: dict[str, tuple[str, str]] = {}
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
+        self._probe_wake = threading.Event()
         self._poison_thread: threading.Thread | None = None
+        self._probe_thread: threading.Thread | None = None
         self._sniff_thread: threading.Thread | None = None
 
         self.gateway_mac: str = ""
@@ -294,32 +313,128 @@ class ArpEnforcer(BaseEnforcer):
         return not any(t.ip == ip and t.mac != mac for t in self._targets.values())
 
     def _probe_target_alive(self, target: BlockedTarget) -> bool:
-        """Send a harmless ARP who-has to check if `target` is currently online on L2."""
-        if not target.ip or not self._resolved_iface:
-            return False
+        """Check whether one `target` is currently online on L2."""
+        return normalize_mac(target.mac) in self._probe_targets_alive([target])
+
+    def _probe_targets_alive(self, targets: list[BlockedTarget]) -> set[str]:
+        """ARP who-has every target in one batch; return the MACs that answered.
+
+        Each target gets a unicast probe (the Wi-Fi AP buffers it for a power-saving client
+        and delivers it, unlike broadcasts that dozing tablets often miss) plus a broadcast
+        one. A who-has is harmless even if the switch floods it, unlike poison frames.
+        """
+        targets = [t for t in targets if t.ip and t.mac]
+        if not targets or not self._resolved_iface:
+            return set()
         sc = self._import_scapy()
         Ether = sc["Ether"]
         ARP = sc["ARP"]
         srp = sc["srp"]
+        wanted = {normalize_mac(t.mac) for t in targets}
+        pkts = []
+        for t in targets:
+            pkts.append(Ether(dst=normalize_mac(t.mac)) / ARP(pdst=t.ip))
+            pkts.append(Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=t.ip))
+        seen: set[str] = set()
         try:
             ans, _ = srp(
-                Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=target.ip),
+                pkts,
                 iface=self._resolved_iface,
-                timeout=0.5,
+                timeout=PROBE_TIMEOUT,
                 retry=0,
                 verbose=False,
             )
             for _, recv in ans:
-                # Match on MAC only: if another device has since been leased this IP, its
-                # reply must not mark the (offline) target alive, or we'd unicast-flood the
-                # stale MAC and blackhole the new owner's IP at the gateway.
-                if normalize_mac(recv.hwsrc) == normalize_mac(target.mac):
-                    return True
+                # Match on MAC only: if another device has since been leased a target's IP,
+                # its reply must not mark the (offline) target alive, or we'd unicast-flood
+                # the stale MAC and blackhole the new owner's IP at the gateway.
+                mac = normalize_mac(recv.hwsrc)
+                if mac in wanted:
+                    seen.add(mac)
         except Exception as exc:
             self._last_error = str(exc)
-        return False
+        return seen
+
+    def _mark_alive_locked(self, mac: str, now: float) -> bool:
+        """Record that `mac` is online. Caller holds self._lock. Returns True if newly online."""
+        newly = now >= self._alive_until.get(mac, 0.0)
+        self._alive_until[mac] = now + ALIVE_TTL_SECONDS
+        self._grace_until[mac] = now + ALIVE_TTL_SECONDS + GATEWAY_GRACE_SECONDS
+        self._missed_probes.pop(mac, None)
+        if newly:
+            self._burst_until[mac] = now + BURST_SECONDS
+        return newly
+
+    def _apply_probe_results(self, probed: list[BlockedTarget], seen: set[str], now: float) -> None:
+        newly_alive: list[BlockedTarget] = []
+        went_offline: list[BlockedTarget] = []
+        with self._lock:
+            for t in probed:
+                current = self._targets.get(t.mac)
+                if current is None:
+                    continue  # unpaused while we were probing
+                if t.mac in seen:
+                    if self._mark_alive_locked(t.mac, now):
+                        newly_alive.append(current)
+                elif now < self._alive_until.get(t.mac, 0.0):
+                    misses = self._missed_probes.get(t.mac, 0) + 1
+                    if misses >= MISSES_BEFORE_OFFLINE:
+                        self._alive_until.pop(t.mac, None)
+                        self._missed_probes.pop(t.mac, None)
+                        went_offline.append(current)
+                    else:
+                        self._missed_probes[t.mac] = misses
+        for t in newly_alive:
+            logger.info("ARP target online — actively pausing %s (%s / %s)", t.name, t.mac, t.ip)
+        for t in went_offline:
+            logger.info(
+                "ARP target stopped answering — router side stays blocked for %ds: %s (%s / %s)",
+                int(GATEWAY_GRACE_SECONDS),
+                t.name,
+                t.mac,
+                t.ip,
+            )
+        if newly_alive:
+            self._wake_event.set()
+
+    def _due_probes(self, now: float) -> list[BlockedTarget]:
+        due: list[BlockedTarget] = []
+        with self._lock:
+            for mac, t in self._targets.items():
+                last = self._last_probe.get(mac)
+                if now < self._alive_until.get(mac, 0.0):
+                    interval = (
+                        PROBE_RETRY_INTERVAL if self._missed_probes.get(mac) else ALIVE_REPROBE_INTERVAL
+                    )
+                else:
+                    interval = OFFLINE_PROBE_INTERVAL
+                if last is None or (now - last) >= interval:
+                    self._last_probe[mac] = now
+                    due.append(t)
+        return due
+
+    def _probe_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._probe_wake.clear()
+            try:
+                due = self._due_probes(time.monotonic())
+                if due:
+                    seen = self._probe_targets_alive(due)
+                    self._apply_probe_results(due, seen, time.monotonic())
+            except Exception as exc:
+                self._last_error = str(exc)
+                logger.warning("ARP probe pass failed: %s", exc)
+            self._probe_wake.wait(1.0)
 
     def _poison_target(self, target: BlockedTarget) -> None:
+        """Poison both sides. Only for targets confirmed alive (never flood offline MACs)."""
+        self._send_poison(target, to_target=True)
+
+    def _poison_gateway_side(self, target: BlockedTarget) -> None:
+        """Poison only the router's entry for `target`; safe for offline MACs (no flooding)."""
+        self._send_poison(target, to_target=False)
+
+    def _send_poison(self, target: BlockedTarget, to_target: bool) -> None:
         if not self.gateway_mac or not self.host_mac or self._is_self_or_gateway(target):
             return
         sc = self._import_scapy()
@@ -327,23 +442,31 @@ class ArpEnforcer(BaseEnforcer):
         ARP = sc["ARP"]
         sendp = sc["sendp"]
 
-        # 1. Tell live target: gateway IP is at BLACKHOLE_MAC (never host_mac)
-        to_target = Ether(src=BLACKHOLE_MAC, dst=target.mac) / ARP(
-            op=2,
-            pdst=target.ip,
-            hwdst=target.mac,
-            psrc=self.gateway_ip,
-            hwsrc=BLACKHOLE_MAC,
-        )
+        frames = []
+        if to_target:
+            # 1. Tell live target: gateway IP is at BLACKHOLE_MAC (never host_mac)
+            frames.append(
+                Ether(src=BLACKHOLE_MAC, dst=target.mac)
+                / ARP(
+                    op=2,
+                    pdst=target.ip,
+                    hwdst=target.mac,
+                    psrc=self.gateway_ip,
+                    hwsrc=BLACKHOLE_MAC,
+                )
+            )
         # 2. Tell gateway: target IP is at BLACKHOLE_MAC (never host_mac)
-        to_gateway = Ether(src=BLACKHOLE_MAC, dst=self.gateway_mac) / ARP(
-            op=2,
-            pdst=self.gateway_ip,
-            hwdst=self.gateway_mac,
-            psrc=target.ip,
-            hwsrc=BLACKHOLE_MAC,
+        frames.append(
+            Ether(src=BLACKHOLE_MAC, dst=self.gateway_mac)
+            / ARP(
+                op=2,
+                pdst=self.gateway_ip,
+                hwdst=self.gateway_mac,
+                psrc=target.ip,
+                hwsrc=BLACKHOLE_MAC,
+            )
         )
-        sendp([to_target, to_gateway], iface=self._resolved_iface, verbose=False)
+        sendp(frames, iface=self._resolved_iface, verbose=False)
         with self._lock:
             self._poisoned_macs.add(target.mac)
             self._last_poison_at[target.mac] = time.monotonic()
@@ -386,62 +509,42 @@ class ArpEnforcer(BaseEnforcer):
                 self._last_error = str(exc)
                 logger.warning("ARP restore failed for %s: %s", target.mac, exc)
 
+    def _poison_plan(self, now: float) -> tuple[list[BlockedTarget], list[BlockedTarget], bool]:
+        """(alive targets: both sides, sleeping targets: router side only, bursting?)."""
+        full: list[BlockedTarget] = []
+        router_only: list[BlockedTarget] = []
+        bursting = False
+        with self._lock:
+            for mac, t in self._targets.items():
+                if now < self._alive_until.get(mac, 0.0):
+                    full.append(t)
+                    if now < self._burst_until.get(mac, 0.0):
+                        bursting = True
+                elif now < self._grace_until.get(mac, 0.0):
+                    router_only.append(t)
+        return full, router_only, bursting
+
     def _poison_loop(self) -> None:
         while not self._stop_event.is_set():
             self._wake_event.clear()
             self._drain_pending_restores()
 
-            with self._lock:
-                snapshot = list(self._targets.values())
-
-            now = time.monotonic()
-            for target in snapshot:
+            full, router_only, bursting = self._poison_plan(time.monotonic())
+            for target, both_sides in [(t, True) for t in full] + [(t, False) for t in router_only]:
                 if self._stop_event.is_set():
                     break
-
-                with self._lock:
-                    alive_until = self._alive_until.get(target.mac, 0.0)
-                    last_probe = self._last_probe.get(target.mac, 0.0)
-
-                is_alive = now < alive_until
-                probe_due = (
-                    (now - last_probe) >= ALIVE_REPROBE_INTERVAL
-                    if is_alive
-                    else (now - last_probe) >= OFFLINE_PROBE_INTERVAL
-                )
-
-                if probe_due:
-                    with self._lock:
-                        self._last_probe[target.mac] = now
-                    probed_alive = self._probe_target_alive(target)
-                    if probed_alive:
-                        with self._lock:
-                            was_alive = now < self._alive_until.get(target.mac, 0.0)
-                            self._alive_until[target.mac] = now + ALIVE_TTL_SECONDS
-                        if not was_alive:
-                            logger.info(
-                                "ARP target online — actively pausing %s (%s / %s)",
-                                target.name,
-                                target.mac,
-                                target.ip,
-                            )
-                        is_alive = True
-                    elif is_alive and (alive_until - now) < (ALIVE_TTL_SECONDS - ALIVE_REPROBE_INTERVAL):
-                        # Target stopped answering ARP probes -> let it age out so we don't flood
-                        with self._lock:
-                            self._alive_until.pop(target.mac, None)
-                        is_alive = False
-
-                if is_alive:
-                    try:
+                try:
+                    if both_sides:
                         self._poison_target(target)
-                    except Exception as exc:
-                        self._last_error = str(exc)
-                        logger.warning(
-                            "ARP poison failed for %s (%s): %s", target.name, target.ip, exc
-                        )
+                    else:
+                        self._poison_gateway_side(target)
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    logger.warning(
+                        "ARP poison failed for %s (%s): %s", target.name, target.ip, exc
+                    )
 
-            self._wake_event.wait(self.interval)
+            self._wake_event.wait(BURST_INTERVAL if bursting else self.interval)
 
     def _handle_sniffed_arp(self, pkt) -> None:
         sc = self._import_scapy()
@@ -458,6 +561,7 @@ class ArpEnforcer(BaseEnforcer):
         psrc = str(getattr(arp, "psrc", ""))
 
         target: BlockedTarget | None = None
+        router_only: BlockedTarget | None = None
         mark_alive = False
         newly_alive = False
         ip_change: tuple[BlockedTarget, str] | None = None
@@ -465,24 +569,23 @@ class ArpEnforcer(BaseEnforcer):
             if src_mac in self._targets:
                 current = self._targets[src_mac]
                 if psrc and psrc != current.ip and self._is_acceptable_new_ip(psrc, src_mac):
-                    moved = BlockedTarget(
-                        device_id=current.device_id, mac=current.mac, ip=psrc, name=current.name
-                    )
+                    moved = replace(current, ip=psrc)
                     self._targets[src_mac] = moved
                     self._ip_overrides[src_mac] = (current.ip, psrc)
                     ip_change = (current, psrc)
                 target = self._targets[src_mac]
                 mark_alive = True
-                now = time.monotonic()
-                newly_alive = now >= self._alive_until.get(src_mac, 0.0)
-                self._alive_until[src_mac] = now + ALIVE_TTL_SECONDS
+                newly_alive = self._mark_alive_locked(src_mac, time.monotonic())
             elif op == 1 and src_mac == self.gateway_mac:
+                now = time.monotonic()
                 for candidate in self._targets.values():
-                    if candidate.ip == pdst and time.monotonic() < self._alive_until.get(
-                        candidate.mac, 0.0
-                    ):
+                    if candidate.ip != pdst:
+                        continue
+                    if now < self._alive_until.get(candidate.mac, 0.0):
                         target = candidate
-                        break
+                    elif now < self._grace_until.get(candidate.mac, 0.0):
+                        router_only = candidate
+                    break
 
         if ip_change is not None:
             old, new_ip = ip_change
@@ -513,6 +616,14 @@ class ArpEnforcer(BaseEnforcer):
                 self._poison_target(target)
             except Exception as exc:
                 self._last_error = str(exc)
+        elif router_only is not None:
+            # The router is re-resolving a sleeping paused device: answer it first.
+            try:
+                self._poison_gateway_side(router_only)
+            except Exception as exc:
+                self._last_error = str(exc)
+        if newly_alive:
+            self._wake_event.set()
 
     def _sniff_loop(self) -> None:
         sc = self._import_scapy()
@@ -541,17 +652,25 @@ class ArpEnforcer(BaseEnforcer):
         self._sniff_thread = threading.Thread(
             target=self._sniff_loop, name="shm-arp-sniff", daemon=True
         )
+        # Probing runs on its own thread: a 1 s probe wait must never pause re-poisoning.
+        self._probe_thread = threading.Thread(
+            target=self._probe_loop, name="shm-arp-probe", daemon=True
+        )
         self._poison_thread.start()
         self._sniff_thread.start()
+        self._probe_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        self._probe_wake.set()
         self.release_all()
         if self._poison_thread and self._poison_thread.is_alive():
             self._poison_thread.join(timeout=3)
         if self._sniff_thread and self._sniff_thread.is_alive():
             self._sniff_thread.join(timeout=3)
+        if self._probe_thread and self._probe_thread.is_alive():
+            self._probe_thread.join(timeout=3)
         self._unpin_gateway_arp()
         logger.info("ArpEnforcer stopped.")
 
@@ -573,7 +692,7 @@ class ArpEnforcer(BaseEnforcer):
                 else:
                     overrides.pop(mac, None)  # DB caught up (or moved again): trust DB
                     dropped_overrides.add(mac)
-            resolved.append(BlockedTarget(device_id=t.device_id, mac=mac, ip=ip, name=t.name))
+            resolved.append(replace(t, mac=mac, ip=ip))
         targets = resolved
         macs_by_ip: dict[str, set[str]] = {}
         for t in targets:
@@ -596,7 +715,7 @@ class ArpEnforcer(BaseEnforcer):
                 overrides[mac] = ov
                 t = safe_targets.get(mac)
                 if t is not None and t.ip == ov[0]:
-                    safe_targets[mac] = BlockedTarget(t.device_id, t.mac, ov[1], t.name)
+                    safe_targets[mac] = replace(t, ip=ov[1])
             old_map = dict(self._targets)
             self._targets = safe_targets
             self._ip_overrides = {
@@ -606,9 +725,14 @@ class ArpEnforcer(BaseEnforcer):
             added = [t for mac, t in safe_targets.items() if mac not in old_map]
             removed = [t for mac, t in old_map.items() if mac not in safe_targets]
 
+            now = time.monotonic()
             for t in added:
                 # Trigger an immediate liveness probe in the background worker
                 self._last_probe.pop(t.mac, None)
+                if t.recently_active:
+                    # The router lists it as connected: cut the router side right away
+                    # rather than waiting for our probe (gateway frames can't flood).
+                    self._grace_until[t.mac] = now + GATEWAY_GRACE_SECONDS
                 logger.info("ARP QUEUED BLOCK %s (%s / %s)", t.name, t.mac, t.ip)
 
             for t in removed:
@@ -617,11 +741,15 @@ class ArpEnforcer(BaseEnforcer):
                 self._alive_until.pop(t.mac, None)
                 self._last_probe.pop(t.mac, None)
                 self._last_poison_at.pop(t.mac, None)
+                self._missed_probes.pop(t.mac, None)
+                self._grace_until.pop(t.mac, None)
+                self._burst_until.pop(t.mac, None)
                 if was_poisoned:
                     self._pending_restore.append(t)
 
         if added or removed:
             self._wake_event.set()
+            self._probe_wake.set()
 
     def release_all(self) -> None:
         with self._lock:
@@ -636,6 +764,9 @@ class ArpEnforcer(BaseEnforcer):
             self._pending_restore.clear()
             self._last_poison_at.clear()
             self._ip_overrides.clear()
+            self._missed_probes.clear()
+            self._grace_until.clear()
+            self._burst_until.clear()
 
         seen: set[str] = set()
         for t in previous:
@@ -656,9 +787,11 @@ class ArpEnforcer(BaseEnforcer):
         with self._lock:
             for mac, t in self._targets.items():
                 alive = now < self._alive_until.get(mac, 0.0)
+                cut = alive or now < self._grace_until.get(mac, 0.0)
                 last_poison = self._last_poison_at.get(mac)
                 out[t.device_id] = {
-                    "state": "blocking" if alive and last_poison is not None else "waiting",
+                    "state": "blocking" if cut and last_poison is not None else "waiting",
+                    "router_only": cut and not alive,
                     "ip": t.ip,
                     "last_poison_age": round(now - last_poison, 1) if last_poison else None,
                 }

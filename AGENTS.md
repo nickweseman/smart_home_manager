@@ -60,6 +60,12 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     standalone PWA OTP sign-in; LAN pause test and cellular 5G (Wi-Fi off, Tailscale VPN off)
     remote pause/unpause enforcement and recovery.
   - Tailscale Serve remains enabled on `127.0.0.1:8000` as a private break-glass backup.
+- **Kill-switch pass (2026-12-20):** **DONE (tests pass); not yet verified live.** Logs showed paused
+  tablets dropping out of the block for minutes: one late reply to a 0.5 s broadcast probe marked the
+  device offline and stopped poisoning both sides. Now (gotcha #8): probes are batched, unicast +
+  broadcast, 1 s timeout, on their own thread; a device goes offline only after 3 missed probes in a row;
+  the router side stays poisoned for 5 min after that (and from the first second for devices the router
+  lists as connected, `BlockedTarget.recently_active`); newly online devices get a 3 s fast re-poison burst.
 - **No phase is in progress.** The next session starts fresh and should ask the user what to do next.
   Candidate follow-ups are listed under "Open follow-ups" below; do not start them unasked.
 - **Fallback (not built; only if ARP fails again):** `app/enforcers/bgw_packetfilter.py`
@@ -121,6 +127,7 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     optional `on_ip_change` hook) & `BlockedTarget` dataclass.
   - `noop.py`: Safe dry-run enforcer (default `SHM_ENFORCER=noop`).
   - `arp.py`: Native Windows Scapy + Npcap bidirectional ARP blackhole enforcer (`BLACKHOLE_MAC`,
+    separate poison / probe / sniff threads, sticky liveness + router-side grace (gotcha #8),
     static active-store Windows gateway ARP pinning via `netsh`, L2 liveness probing so offline MACs
     are never flooded, reactive ARP sniffer that also follows blocked devices to new IPs
     (`_ip_overrides`), per-target status, non-blocking `sync()`, and ARP restoration on unblock/shutdown).
@@ -134,13 +141,15 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     Startup scheduled task (`NT AUTHORITY\SYSTEM`, highest privileges, no 72h timeout).
 - `docs/data-model.md`: SQLite schema, precedence rules, overnight schedule math, and API contract.
   **Read it before touching data or resolver logic.**
-- `tests/` (113 tests, all passing as of 2026-12-13):
+- `tests/` (131 tests, all passing as of 2026-12-20):
   - `test_resolver.py`: precedence, overrides, schedules, DST, BGW HTML & vendor helpers, `ArpEnforcer`
     blackhole/guard tests.
   - `test_api.py`: end-to-end API, favorites, delete, legacy DB migration, shortcuts, panic, auth, and
     `no-store` cache headers.
   - `test_adversarial.py`: malformed input, unsafe MACs/IPs, stale-IP reuse, bad timezones, dangling
     references, enforcer guard edge cases, and the `BLACKHOLE_MAC` self-cancel regression.
+  - `test_arp_liveness.py`: batched unicast probes, sticky liveness, router-side grace, start bursts,
+    and the reconciler's `recently_active` flag.
   - `test_enforcement_status.py`: per-device enforcement status codes, router confirmation, and
     blocked-device IP-change tracking (including unsafe-IP rejections).
 
@@ -187,6 +196,12 @@ The work goes in phases; do one phase at a time and stop for the user's check.
    into the BGW320 kept streaming while paused: the router and the device refresh each other's real MACs
    with unicast ARP the host PC cannot see, and the gaps between re-poisons were enough to carry video.
    Wi-Fi devices were fine at 1.5 s. Verified live: 0.5 s stops the wired device.
+
+8. **Don't let one missed probe lift a pause (`app/enforcers/arp.py`).** Dozing Wi-Fi tablets often miss
+   a broadcast ARP probe or answer late. Keep: unicast + broadcast probes batched on the probe thread
+   (never in the poison loop, whose 0.5 s cadence matters), `MISSES_BEFORE_OFFLINE` misses before
+   "offline", and router-side-only poisoning during `GATEWAY_GRACE_SECONDS`. Router-side frames go only
+   to the gateway's MAC, so they're safe for offline devices; `to_target` frames still need a live device.
 
 ## Working rules
 - Ask before deviating from what the user asked for in the current phase.

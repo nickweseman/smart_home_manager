@@ -171,6 +171,7 @@ class Reconciler:
                             mac=dev.mac,
                             ip=dev.last_ip,
                             name=dev.name,
+                            recently_active=dev.id in active_ids,
                         )
                     )
 

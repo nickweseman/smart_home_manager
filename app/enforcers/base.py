@@ -11,6 +11,9 @@ class BlockedTarget:
     mac: str
     ip: str
     name: str = ""
+    # The router currently lists the device as connected (discovery's `active`). Lets the
+    # ARP enforcer cut the router side at once, before its own liveness probe answers.
+    recently_active: bool = False
 
 
 class BaseEnforcer(ABC):
