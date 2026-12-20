@@ -60,12 +60,21 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     standalone PWA OTP sign-in; LAN pause test and cellular 5G (Wi-Fi off, Tailscale VPN off)
     remote pause/unpause enforcement and recovery.
   - Tailscale Serve remains enabled on `127.0.0.1:8000` as a private break-glass backup.
-- **Kill-switch pass (2026-12-20):** **DONE (tests pass); not yet verified live.** Logs showed paused
+- **Kill-switch pass (2026-12-20):** **DONE & DEPLOYED; live pause test still pending.** Logs showed paused
   tablets dropping out of the block for minutes: one late reply to a 0.5 s broadcast probe marked the
   device offline and stopped poisoning both sides. Now (gotcha #8): probes are batched, unicast +
   broadcast, 1 s timeout, on their own thread; a device goes offline only after 3 missed probes in a row;
   the router side stays poisoned for 5 min after that (and from the first second for devices the router
   lists as connected, `BlockedTarget.recently_active`); newly online devices get a 3 s fast re-poison burst.
+  - Service restarted on the new code 2026-12-20 08:06 local; `/api/health` OK, no errors.
+  - **Next session: ask the user how the next real pause went.** To check it: pause the kids' group while
+    a device is in use and have them start *new* content (buffered video still plays out; offline games
+    never need the internet). In the log, look for `ARP target online` within ~1 s of `QUEUED BLOCK`, and
+    for `stopped answering — router side stays blocked` lines (a device dropping out). Before this pass,
+    a Kindle Fire was re-detected every few minutes during a pause; each re-detection was a leak window.
+  - Not built (offer only if the live test still shows leaks): actively cutting a paused device's open
+    connections (TCP RST injection from the gateway→blackhole frames the host PC receives). It wouldn't stop
+    buffered video and does nothing for QUIC/UDP, so it's a second step at most.
 - **No phase is in progress.** The next session starts fresh and should ask the user what to do next.
   Candidate follow-ups are listed under "Open follow-ups" below; do not start them unasked.
 - **Fallback (not built; only if ARP fails again):** `app/enforcers/bgw_packetfilter.py`
