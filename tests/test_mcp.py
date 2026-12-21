@@ -554,3 +554,115 @@ def test_mcp_read_write_tools_and_protected_safety(tmp_path: Path):
         # Cannot edit/delete system group Everyone
         assert call("update_group", {"group": "Everyone", "name": "All"})["isError"] is True
         assert call("delete_group", {"group": "Everyone"})["isError"] is True
+
+
+def test_resolve_manual_rule_window_logic():
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    from app.resolver import resolve_manual_rule_window
+
+    tz = ZoneInfo("America/Chicago")
+    # 2026-12-21 13:00 CST (19:00 UTC)
+    now_utc = datetime(2026, 12, 21, 19, 0, tzinfo=timezone.utc)
+
+    # 20:00 later today -> same day 20:00 CST (next day 02:00 UTC)
+    s, e, fut = resolve_manual_rule_window(
+        starts_at="20:00", ends_at=None, duration_minutes=None, tz_name="America/Chicago", now_utc=now_utc
+    )
+    assert fut is True
+    assert s.astimezone(tz) == datetime(2026, 12, 21, 20, 0, tzinfo=tz)
+    assert e is None
+
+    # 10:00 already passed -> tomorrow 10:00 CST
+    s2, e2, fut2 = resolve_manual_rule_window(
+        starts_at="10:00", ends_at=None, duration_minutes=60, tz_name="America/Chicago", now_utc=now_utc
+    )
+    assert fut2 is True
+    assert s2.astimezone(tz) == datetime(2026, 12, 22, 10, 0, tzinfo=tz)
+    assert e2.astimezone(tz) == datetime(2026, 12, 22, 11, 0, tzinfo=tz)
+
+    # Overnight ends_at wraps to next morning
+    s3, e3, _ = resolve_manual_rule_window(
+        starts_at="20:00", ends_at="07:00", duration_minutes=None, tz_name="America/Chicago", now_utc=now_utc
+    )
+    assert s3.astimezone(tz) == datetime(2026, 12, 21, 20, 0, tzinfo=tz)
+    assert e3.astimezone(tz) == datetime(2026, 12, 22, 7, 0, tzinfo=tz)
+
+    # Reject both duration_minutes and ends_at
+    with pytest.raises(ValueError, match="not both"):
+        resolve_manual_rule_window(
+            starts_at="20:00", ends_at="22:00", duration_minutes=60, tz_name="America/Chicago", now_utc=now_utc
+        )
+
+    # Reject past ISO timestamp
+    with pytest.raises(ValueError, match="future"):
+        resolve_manual_rule_window(
+            starts_at="2026-12-21T12:00:00-06:00",
+            ends_at=None,
+            duration_minutes=None,
+            tz_name="America/Chicago",
+            now_utc=now_utc,
+        )
+
+
+def test_one_off_scheduled_downtime_via_mcp_and_rest(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    client, _, _ = _make_app(tmp_path)
+    with client:
+        d1 = client.post(
+            "/api/devices",
+            json={"mac": "aa:bb:cc:dd:ee:11", "name": "Kids Tablet", "last_ip": "192.168.1.60"},
+        ).json()
+        g1 = client.post("/api/groups", json={"name": "Kids", "device_ids": [d1["id"]]}).json()
+
+        def call(name: str, arguments: dict | None = None) -> dict:
+            r = _rpc(client, STATIC_TOKEN, "tools/call", {"name": name, "arguments": arguments or {}})
+            assert r.status_code == 200, r.text
+            return r.json()["result"]
+
+        # Schedule a one-off pause 2 hours from now (without creating a recurring schedule)
+        start_future = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        res = call("pause_group", {"group": "Kids", "starts_at": start_future, "duration_minutes": 90})
+        assert not res["isError"]
+        body = json.loads(res["content"][0]["text"])
+        assert body["scheduled"] is True
+        assert body["starts_at"] == start_future
+        assert body["ends_at"] is not None
+
+        # Schedules tab stays empty; device is NOT blocked yet; pending_rule is visible in REST & MCP
+        state = client.get("/api/state").json()
+        assert state["schedules"] == []
+        kids_grp = next(g for g in state["groups"] if g["id"] == g1["id"])
+        assert kids_grp["action"] == "none"
+        assert kids_grp["pending_rule"]["action"] == "block"
+        assert kids_grp["pending_rule"]["starts_at"] == start_future
+
+        st = json.loads(call("get_status")["content"][0]["text"])
+        assert st["counts"]["blocked_devices"] == 0
+        assert st["counts"]["pending_one_off"] == 1
+        assert st["pending_one_off"][0]["target_name"] == "Kids"
+
+        # An active allow override + a future pause can coexist, and pending_only=True cancels only the future one
+        assert not call("unpause_group", {"group": "Kids", "duration_minutes": 30})["isError"]
+        assert not call("pause_group", {"group": "Kids", "starts_at": start_future})["isError"]
+        cleared = json.loads(
+            call("clear_group_override", {"group": "Kids", "pending_only": True})["content"][0]["text"]
+        )
+        assert cleared["cleared"] == 1
+        state2 = client.get("/api/state").json()
+        kids_grp2 = next(g for g in state2["groups"] if g["id"] == g1["id"])
+        assert kids_grp2["action"] == "allow"
+        assert kids_grp2["pending_rule"] is None
+
+        # REST API also supports starts_at + pending_only cancel
+        r_post = client.post(
+            f"/api/devices/{d1['id']}/rule",
+            json={"action": "block", "starts_at": start_future, "duration_minutes": 45},
+        )
+        assert r_post.status_code == 200
+        assert r_post.json()["scheduled"] is True
+        r_del = client.delete(f"/api/devices/{d1['id']}/rules?pending_only=true")
+        assert r_del.status_code == 200
+        assert r_del.json()["cleared"] == 1

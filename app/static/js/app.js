@@ -66,6 +66,22 @@
     return `until ${timeStr}`;
   }
 
+  function formatPendingRule(rule) {
+    if (!rule || !rule.starts_at) return "";
+    const start = new Date(rule.starts_at);
+    if (Number.isNaN(start.getTime())) return "";
+    const startStr = start.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const verb = rule.action === "block" ? "Pause" : "Allow";
+    if (rule.ends_at) {
+      const end = new Date(rule.ends_at);
+      if (!Number.isNaN(end.getTime())) {
+        const endStr = end.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        return `${verb} ${startStr} – ${endStr}`;
+      }
+    }
+    return `${verb} at ${startStr}`;
+  }
+
   function formatDaysMask(mask) {
     if (mask === 127) return "Every day";
     if (mask === 31) return "Mon–Fri";
@@ -139,6 +155,9 @@
           : `<span class="badge badge-ok">Active</span>`;
 
         const systemTag = g.is_system ? `<span class="badge badge-info">Built-in</span>` : "";
+        const pendingBadge = g.pending_rule
+          ? `<span class="badge badge-dry">${esc(formatPendingRule(g.pending_rule))}</span>`
+          : "";
 
         let memberTags = "";
         if (!g.is_system && g.device_ids && g.device_ids.length) {
@@ -162,6 +181,7 @@
                   <span class="card-title">${esc(g.name)}</span>
                   ${systemTag}
                   ${statusBadge}
+                  ${pendingBadge}
                 </div>
                 <div class="card-meta">
                   ${g.member_count} device${g.member_count === 1 ? "" : "s"}
@@ -191,6 +211,11 @@
               ${
                 g.action === "allow" && g.has_manual_override
                   ? `<button class="btn btn-sm btn-ghost" data-group-action="clear" data-group-id="${g.id}" type="button">End Override</button>`
+                  : ""
+              }
+              ${
+                g.pending_rule
+                  ? `<button class="btn btn-sm btn-ghost" data-group-action="clear-pending" data-group-id="${g.id}" type="button">Cancel Scheduled</button>`
                   : ""
               }
               ${
@@ -254,6 +279,9 @@
       : d.source === "device_manual"
       ? `<span class="badge badge-ok">Allowed override${ends ? " " + esc(ends) : ""}</span>`
       : `<span class="badge badge-muted">${d.active ? "Online" : "Offline"}</span>`;
+    const pendingBadge = d.pending_rule
+      ? `<span class="badge badge-dry">${esc(formatPendingRule(d.pending_rule))}</span>`
+      : "";
 
     const groupTags = d.group_ids
       .map((gid) => `<span class="badge badge-muted">${esc(groupMap.get(gid) || "#" + gid)}</span>`)
@@ -288,6 +316,9 @@
           deviceActionBtns += `<button class="btn btn-sm btn-ghost" data-device-action="clear" data-device-id="${d.id}" type="button">Clear Override</button>`;
         }
       }
+      if (d.pending_rule) {
+        deviceActionBtns += `<button class="btn btn-sm btn-ghost" data-device-action="clear-pending" data-device-id="${d.id}" type="button">Cancel Scheduled</button>`;
+      }
     }
 
     return `
@@ -298,6 +329,7 @@
               <span class="dot ${dotClass}"></span>
               <span class="card-title">${esc(d.name)}</span>
               ${stateBadge}
+              ${pendingBadge}
               ${enforcement.badge}
             </div>
             <div class="card-meta">
@@ -474,6 +506,10 @@
           <button class="btn" data-dur="480" type="button">8 hours</button>
         </div>
         <div class="field">
+          <label for="rule-start-time">Start at (optional, one-time — leave blank for now)</label>
+          <input id="rule-start-time" type="time" />
+        </div>
+        <div class="field">
           <label for="custom-mins">Or custom minutes</label>
           <div style="display:flex;gap:8px;">
             <input id="custom-mins" type="number" min="1" max="43200" placeholder="e.g. 45" />
@@ -487,18 +523,21 @@
     const submit = async (mins) => {
       if (busy) return;
       busy = true;
+      const startTime = (document.getElementById("rule-start-time")?.value || "").trim();
       document.querySelectorAll("#modal-body button").forEach((b) => (b.disabled = true));
       try {
         const endpoint =
           targetType === "group"
             ? `/api/groups/${targetId}/rule`
             : `/api/devices/${targetId}/rule`;
+        const payload = { action, duration_minutes: mins };
+        if (startTime) payload.starts_at = startTime;
         await api(endpoint, {
           method: "POST",
-          body: JSON.stringify({ action, duration_minutes: mins }),
+          body: JSON.stringify(payload),
         });
         closeModal();
-        showToast(`${verb} applied to ${label}`);
+        showToast(startTime ? `${verb} scheduled for ${label} at ${startTime}` : `${verb} applied to ${label}`);
         await loadState();
       } catch (err) {
         busy = false;
@@ -984,10 +1023,15 @@
         const act = actionBtn.getAttribute("data-group-action");
         const grp = (state.data.groups || []).find((g) => g.id === gid);
         if (!grp) return;
-        if (act === "clear") {
+        if (act === "clear" || act === "clear-pending") {
           try {
-            await api(`/api/groups/${gid}/rules`, { method: "DELETE" });
-            showToast(`Cleared manual rule for ${grp.name}`);
+            const q = act === "clear-pending" ? "?pending_only=true" : "";
+            await api(`/api/groups/${gid}/rules${q}`, { method: "DELETE" });
+            showToast(
+              act === "clear-pending"
+                ? `Cancelled scheduled rule for ${grp.name}`
+                : `Cleared manual rule for ${grp.name}`
+            );
             await loadState();
           } catch (err) {
             showToast(err.message, true);
@@ -1026,10 +1070,15 @@
         const act = actionBtn.getAttribute("data-device-action");
         const dev = (state.data.devices || []).find((d) => d.id === did);
         if (!dev) return;
-        if (act === "clear") {
+        if (act === "clear" || act === "clear-pending") {
           try {
-            await api(`/api/devices/${did}/rules`, { method: "DELETE" });
-            showToast(`Cleared override for ${dev.name}`);
+            const q = act === "clear-pending" ? "?pending_only=true" : "";
+            await api(`/api/devices/${did}/rules${q}`, { method: "DELETE" });
+            showToast(
+              act === "clear-pending"
+                ? `Cancelled scheduled rule for ${dev.name}`
+                : `Cleared override for ${dev.name}`
+            );
             await loadState();
           } catch (err) {
             showToast(err.message, true);

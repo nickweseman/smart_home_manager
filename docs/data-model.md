@@ -69,8 +69,8 @@ All `/api/*` responses include `Cache-Control: no-store, no-cache, must-revalida
 - `GET /api/state` — Full snapshot (devices with effective state, `enforcement` status (see below), `vendor`, `favorite`, + group IDs; groups with effective state + member IDs; schedules; enforcer status; recent audit log).
 - `POST /api/devices` / `PATCH /api/devices/{id}` / `DELETE /api/devices/{id}` — Add, edit (`name`, `protected`, `favorite`, `group_ids`), or remove non-protected devices.
 - `PUT /api/favorites` — Bulk-update favorite devices pinned on the Groups tab (`{"device_ids": [...]}`).
-- `POST /api/devices/{id}/rule` — Body `{"action": "block"|"allow", "duration_minutes": 60 | null}` (or `DELETE /api/devices/{id}/rules` to clear manual overrides).
-- `POST /api/groups/{id}/rule` — Body `{"action": "block"|"allow", "duration_minutes": 60 | null}` (or `DELETE /api/groups/{id}/rules` to clear manual overrides).
+- `POST /api/devices/{id}/rule` — Body `{"action": "block"|"allow", "duration_minutes": 60 | null, "starts_at": "20:00" | "<iso>" | null, "ends_at": "07:00" | "<iso>" | null}` for immediate or one-off future rules without creating a recurring schedule (or `DELETE /api/devices/{id}/rules?pending_only=true` to cancel only a pending one-off rule).
+- `POST /api/groups/{id}/rule` — Same body for immediate or one-off future group rules (`DELETE /api/groups/{id}/rules?pending_only=true` to cancel pending). `GET /api/state` exposes `pending_rule` on groups and devices.
 - `POST /api/shortcuts/group/{group_name}/{action}?minutes=30` — Name-based endpoint tailored for one-tap iOS Shortcuts / Siri (`action` = `block`, `allow`, or `clear`).
 - `POST /api/shortcuts/device/{device_name}/{action}?minutes=30` — Name-based shortcut endpoint for a single device.
 - `POST /api/panic/release-all` — Clears all active manual block rules (and disables active schedule blocks if `disable_schedules=true`) and immediately calls `enforcer.release_all()`.

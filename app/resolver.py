@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.db import parse_utc_iso
+
+_HHMM_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", re.ASCII)
+MAX_MANUAL_RULE_DAYS = 30
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,95 @@ class GroupResolvedState:
 def _parse_hhmm(value: str) -> time:
     hh_str, mm_str = value.strip().split(":", 1)
     return time(hour=int(hh_str), minute=int(mm_str))
+
+
+def _parse_rule_time(value: str, tz: ZoneInfo, anchor_local: datetime) -> datetime:
+    """Parse either 24-hour local HH:MM (next occurrence after anchor_local) or ISO-8601."""
+    cleaned = value.strip()
+    if _HHMM_RE.match(cleaned):
+        t = _parse_hhmm(cleaned)
+        cand = datetime.combine(anchor_local.date(), t, tzinfo=tz)
+        if cand <= anchor_local:
+            cand = datetime.combine(anchor_local.date() + timedelta(days=1), t, tzinfo=tz)
+        return cand.astimezone(timezone.utc)
+
+    iso_str = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid time {value!r}; use 24-hour HH:MM (e.g. '20:00') or ISO-8601 timestamp."
+        ) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt.astimezone(timezone.utc)
+
+
+def resolve_manual_rule_window(
+    *,
+    starts_at: str | None,
+    ends_at: str | None,
+    duration_minutes: int | None,
+    tz_name: str,
+    now_utc: datetime,
+) -> tuple[datetime, datetime | None, bool]:
+    """Compute (starts_at_utc, ends_at_utc, is_future) for an immediate or one-off scheduled rule."""
+    if ends_at and duration_minutes is not None:
+        raise ValueError("Specify either duration_minutes or ends_at, not both.")
+    try:
+        tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise ValueError(f"Unknown timezone: {tz_name!r}") from exc
+
+    now_local = now_utc.astimezone(tz)
+    if starts_at and starts_at.strip():
+        start_utc = _parse_rule_time(starts_at, tz, now_local)
+        if start_utc < now_utc - timedelta(minutes=1):
+            raise ValueError("starts_at must be in the future (or omit to start immediately).")
+        if start_utc > now_utc + timedelta(days=MAX_MANUAL_RULE_DAYS):
+            raise ValueError(f"starts_at cannot be more than {MAX_MANUAL_RULE_DAYS} days in the future.")
+    else:
+        start_utc = now_utc
+
+    is_future = start_utc > now_utc
+
+    if duration_minutes is not None:
+        if isinstance(duration_minutes, bool) or not isinstance(duration_minutes, int):
+            raise ValueError("duration_minutes must be an integer.")
+        if duration_minutes < 1 or duration_minutes > 60 * 24 * MAX_MANUAL_RULE_DAYS:
+            raise ValueError(f"duration_minutes must be between 1 and {60 * 24 * MAX_MANUAL_RULE_DAYS}.")
+        end_utc: datetime | None = start_utc + timedelta(minutes=duration_minutes)
+    elif ends_at and ends_at.strip():
+        end_utc = _parse_rule_time(ends_at, tz, start_utc.astimezone(tz))
+        if end_utc <= start_utc:
+            raise ValueError("ends_at must be after starts_at.")
+        if end_utc > start_utc + timedelta(days=MAX_MANUAL_RULE_DAYS):
+            raise ValueError(f"ends_at cannot be more than {MAX_MANUAL_RULE_DAYS} days after starts_at.")
+    else:
+        end_utc = None
+
+    return start_utc, end_utc, is_future
+
+
+def pick_pending_rule(
+    rules: list[RuleRecord],
+    target_type: str,
+    target_id: int,
+    now_utc: datetime,
+) -> RuleRecord | None:
+    """Return the next upcoming future manual rule for a target, if any."""
+    upcoming = [
+        r
+        for r in rules
+        if r.source == "manual"
+        and r.target_type == target_type
+        and r.target_id == target_id
+        and r.starts_at > now_utc
+        and (r.ends_at is None or r.ends_at > r.starts_at)
+    ]
+    if not upcoming:
+        return None
+    return min(upcoming, key=lambda r: (r.starts_at, -r.id))
 
 
 def is_schedule_active(schedule: ScheduleRecord, now_utc: datetime) -> bool:

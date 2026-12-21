@@ -42,8 +42,10 @@ from app.reconciler import Reconciler
 from app.resolver import (
     is_rule_active,
     load_snapshot_from_db,
+    pick_pending_rule,
     resolve_all_devices,
     resolve_groups,
+    resolve_manual_rule_window,
 )
 
 logger = logging.getLogger("shm.mcp")
@@ -179,12 +181,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "pause_group",
-        "description": "Pause internet access for all non-protected devices in a group (indefinitely or for duration_minutes).",
+        "description": "Pause internet access for all non-protected devices in a group — immediately or starting at a one-off future time (without creating a recurring schedule).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "group": {"type": ["string", "integer"], "description": "Group name (case-insensitive) or group id."},
-                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional auto-expiry duration in minutes."},
+                "starts_at": {"type": "string", "description": "Optional one-off start time: 24-hour local HH:MM (next upcoming occurrence, e.g. '20:00' for 8pm) or ISO-8601 timestamp. Omit to start now."},
+                "ends_at": {"type": "string", "description": "Optional end time: 24-hour local HH:MM (wraps overnight if <= starts_at, e.g. '07:00') or ISO-8601. Mutually exclusive with duration_minutes."},
+                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional auto-expiry duration in minutes (measured from starts_at)."},
             },
             "required": ["group"],
             "additionalProperties": False,
@@ -192,12 +196,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "unpause_group",
-        "description": "Allow internet access for a group (overrides active schedules on that group; optional duration_minutes).",
+        "description": "Allow internet access for a group (overrides active schedules on that group; immediate or one-off scheduled).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "group": {"type": ["string", "integer"], "description": "Group name (case-insensitive) or group id."},
-                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional override duration in minutes."},
+                "starts_at": {"type": "string", "description": "Optional one-off start time: 24-hour local HH:MM or ISO-8601. Omit to start now."},
+                "ends_at": {"type": "string", "description": "Optional end time: 24-hour local HH:MM or ISO-8601. Mutually exclusive with duration_minutes."},
+                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional override duration in minutes (measured from starts_at)."},
             },
             "required": ["group"],
             "additionalProperties": False,
@@ -205,11 +211,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "clear_group_override",
-        "description": "Clear any manual pause/allow override on a group so recurring schedules or default allow take effect.",
+        "description": "Clear manual pause/allow overrides (active and/or pending one-off scheduled) on a group so recurring schedules or default allow take effect.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "group": {"type": ["string", "integer"], "description": "Group name (case-insensitive) or group id."},
+                "pending_only": {"type": "boolean", "default": False, "description": "If true, cancel only future pending one-off rules without disturbing an active rule."},
             },
             "required": ["group"],
             "additionalProperties": False,
@@ -217,12 +224,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "pause_device",
-        "description": "Pause internet access for a single non-protected device (indefinitely or for duration_minutes). Beats group rules.",
+        "description": "Pause internet access for a single non-protected device — immediately or starting at a one-off future time (without creating a recurring schedule). Beats group rules.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "device": {"type": ["string", "integer"], "description": "Device id, exact name, hostname, or MAC address."},
-                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional auto-expiry duration in minutes."},
+                "starts_at": {"type": "string", "description": "Optional one-off start time: 24-hour local HH:MM (next upcoming occurrence, e.g. '20:00') or ISO-8601. Omit to start now."},
+                "ends_at": {"type": "string", "description": "Optional end time: 24-hour local HH:MM (wraps overnight if <= starts_at) or ISO-8601. Mutually exclusive with duration_minutes."},
+                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional auto-expiry duration in minutes (measured from starts_at)."},
             },
             "required": ["device"],
             "additionalProperties": False,
@@ -230,12 +239,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "unpause_device",
-        "description": "Allow internet access for a single device (beats paused groups and schedules; optional duration_minutes).",
+        "description": "Allow internet access for a single device (beats paused groups and schedules; immediate or one-off scheduled).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "device": {"type": ["string", "integer"], "description": "Device id, exact name, hostname, or MAC address."},
-                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional override duration in minutes."},
+                "starts_at": {"type": "string", "description": "Optional one-off start time: 24-hour local HH:MM or ISO-8601. Omit to start now."},
+                "ends_at": {"type": "string", "description": "Optional end time: 24-hour local HH:MM or ISO-8601. Mutually exclusive with duration_minutes."},
+                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional override duration in minutes (measured from starts_at)."},
             },
             "required": ["device"],
             "additionalProperties": False,
@@ -243,11 +254,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "clear_device_override",
-        "description": "Clear any manual pause/allow override on a device so its groups/schedules decide.",
+        "description": "Clear manual pause/allow overrides (active and/or pending one-off scheduled) on a device so its groups/schedules decide.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "device": {"type": ["string", "integer"], "description": "Device id, exact name, hostname, or MAC address."},
+                "pending_only": {"type": "boolean", "default": False, "description": "If true, cancel only future pending one-off rules without disturbing an active rule."},
             },
             "required": ["device"],
             "additionalProperties": False,
@@ -496,35 +508,68 @@ def build_mcp_router(
         duration_minutes: int | None,
         actor: str,
         label: str,
-    ) -> tuple[int, str | None]:
+        starts_at: str | None = None,
+        ends_at: str | None = None,
+    ) -> tuple[int, str, str | None, bool]:
         now = datetime.now(timezone.utc)
         now_iso = format_utc_iso(now)
-        ends_iso = (
-            format_utc_iso(now + timedelta(minutes=duration_minutes))
-            if duration_minutes is not None
-            else None
+        start_dt, end_dt, is_future = resolve_manual_rule_window(
+            starts_at=starts_at,
+            ends_at=ends_at,
+            duration_minutes=duration_minutes,
+            tz_name=settings.timezone,
+            now_utc=now,
         )
-        conn.execute(
-            "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
-            (target_type, target_id),
-        )
+        starts_iso = format_utc_iso(start_dt)
+        ends_iso = format_utc_iso(end_dt) if end_dt is not None else None
+        if is_future:
+            conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual' AND starts_at > ?",
+                (target_type, target_id, now_iso),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
+                (target_type, target_id),
+            )
         cur = conn.execute(
             """
             INSERT INTO rules (target_type, target_id, action, source, schedule_id, starts_at, ends_at, created_at)
             VALUES (?, ?, ?, 'manual', NULL, ?, ?, ?)
             """,
-            (target_type, target_id, action, now_iso, ends_iso, now_iso),
+            (target_type, target_id, action, starts_iso, ends_iso, now_iso),
         )
-        dur_text = f" for {duration_minutes}m" if duration_minutes else ""
-        log_audit(conn, actor, f"{target_type}_{action}", f"{label}{dur_text}")
-        return int(cur.lastrowid), ends_iso
+        parts = [label]
+        if is_future:
+            parts.append(f"at {starts_iso}")
+        if duration_minutes:
+            parts.append(f"for {duration_minutes}m")
+        elif ends_iso:
+            parts.append(f"until {ends_iso}")
+        log_audit(conn, actor, f"{target_type}_{action}", " ".join(parts))
+        return int(cur.lastrowid), starts_iso, ends_iso, is_future
 
-    def _clear_manual_rules(conn, target_type: str, target_id: int, actor: str, label: str) -> int:
-        cur = conn.execute(
-            "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
-            (target_type, target_id),
-        )
-        log_audit(conn, actor, f"{target_type}_clear", label)
+    def _clear_manual_rules(
+        conn,
+        target_type: str,
+        target_id: int,
+        actor: str,
+        label: str,
+        pending_only: bool = False,
+    ) -> int:
+        if pending_only:
+            now_iso = utc_now_iso()
+            cur = conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual' AND starts_at > ?",
+                (target_type, target_id, now_iso),
+            )
+            log_audit(conn, actor, f"{target_type}_clear_pending", label)
+        else:
+            cur = conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
+                (target_type, target_id),
+            )
+            log_audit(conn, actor, f"{target_type}_clear", label)
         return cur.rowcount
 
     def _build_state_snapshot():
@@ -551,6 +596,7 @@ def build_mcp_router(
         for d in dev_records:
             raw = raw_devs[d.id]
             st = resolved_devs[d.id]
+            pend = pick_pending_rule(rule_records, "device", d.id, now_utc)
             devices.append(
                 {
                     "id": d.id,
@@ -571,6 +617,16 @@ def build_mcp_router(
                     "source": st.source,
                     "ends_at": format_utc_iso(st.ends_at) if st.ends_at else None,
                     "has_manual_override": ("device", d.id) in active_manual,
+                    "pending_rule": (
+                        {
+                            "id": pend.id,
+                            "action": pend.action,
+                            "starts_at": format_utc_iso(pend.starts_at),
+                            "ends_at": format_utc_iso(pend.ends_at) if pend.ends_at else None,
+                        }
+                        if pend
+                        else None
+                    ),
                     "enforcement": (
                         enforcement.get(d.id, {"code": "pending", "ip": d.last_ip})
                         if st.blocked and not d.protected
@@ -582,6 +638,7 @@ def build_mcp_router(
         groups = []
         for g in group_records:
             gst = resolved_groups[g.id]
+            pend = pick_pending_rule(rule_records, "group", g.id, now_utc)
             members = (
                 [d for d in dev_records if not d.protected]
                 if g.is_system
@@ -601,6 +658,16 @@ def build_mcp_router(
                     "source": gst.source,
                     "ends_at": format_utc_iso(gst.ends_at) if gst.ends_at else None,
                     "has_manual_override": ("group", g.id) in active_manual,
+                    "pending_rule": (
+                        {
+                            "id": pend.id,
+                            "action": pend.action,
+                            "starts_at": format_utc_iso(pend.starts_at),
+                            "ends_at": format_utc_iso(pend.ends_at) if pend.ends_at else None,
+                        }
+                        if pend
+                        else None
+                    ),
                 }
             )
 
@@ -656,6 +723,25 @@ def build_mcp_router(
                     for d in devices
                     if d["blocked"]
                 ]
+                pending_one_off = [
+                    {
+                        "target_type": "group",
+                        "target_id": g["id"],
+                        "target_name": g["name"],
+                        **g["pending_rule"],
+                    }
+                    for g in groups
+                    if g["pending_rule"]
+                ] + [
+                    {
+                        "target_type": "device",
+                        "target_id": d["id"],
+                        "target_name": d["name"],
+                        **d["pending_rule"],
+                    }
+                    for d in devices
+                    if d["pending_rule"]
+                ]
                 return _tool_ok(
                     {
                         "server_time_utc": format_utc_iso(now_utc),
@@ -669,9 +755,11 @@ def build_mcp_router(
                             "groups": len(groups),
                             "schedules": len(schedules),
                             "enabled_schedules": sum(1 for s in schedules if s["enabled"]),
+                            "pending_one_off": len(pending_one_off),
                         },
                         "paused_groups": paused_groups,
                         "blocked_devices": blocked_devices,
+                        "pending_one_off": pending_one_off,
                     }
                 )
 
@@ -739,10 +827,20 @@ def build_mcp_router(
             if name in ("pause_group", "unpause_group"):
                 action = "block" if name == "pause_group" else "allow"
                 duration = _validate_duration(args.get("duration_minutes"))
+                starts_at_arg = args.get("starts_at")
+                ends_at_arg = args.get("ends_at")
                 with db.connect() as conn:
                     grp = _resolve_group(conn, args.get("group"))
-                    rule_id, ends_at = _insert_manual_rule(
-                        conn, "group", int(grp["id"]), action, duration, actor, str(grp["name"])
+                    rule_id, starts_iso, ends_iso, is_future = _insert_manual_rule(
+                        conn,
+                        "group",
+                        int(grp["id"]),
+                        action,
+                        duration,
+                        actor,
+                        str(grp["name"]),
+                        starts_at=str(starts_at_arg) if starts_at_arg is not None else None,
+                        ends_at=str(ends_at_arg) if ends_at_arg is not None else None,
                     )
                 _reconcile_sync()
                 return _tool_ok(
@@ -751,24 +849,42 @@ def build_mcp_router(
                         "group_id": int(grp["id"]),
                         "group": str(grp["name"]),
                         "action": action,
+                        "scheduled": is_future,
+                        "starts_at": starts_iso,
+                        "ends_at": ends_iso,
                         "duration_minutes": duration,
-                        "ends_at": ends_at,
                         "rule_id": rule_id,
                     }
                 )
 
             if name == "clear_group_override":
+                pending_only = bool(args.get("pending_only", False))
                 with db.connect() as conn:
                     grp = _resolve_group(conn, args.get("group"))
-                    cleared = _clear_manual_rules(conn, "group", int(grp["id"]), actor, str(grp["name"]))
+                    cleared = _clear_manual_rules(
+                        conn,
+                        "group",
+                        int(grp["id"]),
+                        actor,
+                        str(grp["name"]),
+                        pending_only=pending_only,
+                    )
                 _reconcile_sync()
                 return _tool_ok(
-                    {"ok": True, "group_id": int(grp["id"]), "group": str(grp["name"]), "cleared": cleared}
+                    {
+                        "ok": True,
+                        "group_id": int(grp["id"]),
+                        "group": str(grp["name"]),
+                        "pending_only": pending_only,
+                        "cleared": cleared,
+                    }
                 )
 
             if name in ("pause_device", "unpause_device"):
                 action = "block" if name == "pause_device" else "allow"
                 duration = _validate_duration(args.get("duration_minutes"))
+                starts_at_arg = args.get("starts_at")
+                ends_at_arg = args.get("ends_at")
                 with db.connect() as conn:
                     dev = _resolve_device(conn, args.get("device"))
                     if action == "block" and bool(dev["protected"]):
@@ -776,8 +892,16 @@ def build_mcp_router(
                             f"Cannot pause protected device {dev['name']!r} (#{dev['id']})."
                         )
                     label = str(dev["name"] or dev["hostname"] or dev["mac"])
-                    rule_id, ends_at = _insert_manual_rule(
-                        conn, "device", int(dev["id"]), action, duration, actor, label
+                    rule_id, starts_iso, ends_iso, is_future = _insert_manual_rule(
+                        conn,
+                        "device",
+                        int(dev["id"]),
+                        action,
+                        duration,
+                        actor,
+                        label,
+                        starts_at=str(starts_at_arg) if starts_at_arg is not None else None,
+                        ends_at=str(ends_at_arg) if ends_at_arg is not None else None,
                     )
                 _reconcile_sync()
                 return _tool_ok(
@@ -786,20 +910,36 @@ def build_mcp_router(
                         "device_id": int(dev["id"]),
                         "device": label,
                         "action": action,
+                        "scheduled": is_future,
+                        "starts_at": starts_iso,
+                        "ends_at": ends_iso,
                         "duration_minutes": duration,
-                        "ends_at": ends_at,
                         "rule_id": rule_id,
                     }
                 )
 
             if name == "clear_device_override":
+                pending_only = bool(args.get("pending_only", False))
                 with db.connect() as conn:
                     dev = _resolve_device(conn, args.get("device"))
                     label = str(dev["name"] or dev["hostname"] or dev["mac"])
-                    cleared = _clear_manual_rules(conn, "device", int(dev["id"]), actor, label)
+                    cleared = _clear_manual_rules(
+                        conn,
+                        "device",
+                        int(dev["id"]),
+                        actor,
+                        label,
+                        pending_only=pending_only,
+                    )
                 _reconcile_sync()
                 return _tool_ok(
-                    {"ok": True, "device_id": int(dev["id"]), "device": label, "cleared": cleared}
+                    {
+                        "ok": True,
+                        "device_id": int(dev["id"]),
+                        "device": label,
+                        "pending_only": pending_only,
+                        "cleared": cleared,
+                    }
                 )
 
             if name == "create_group":
@@ -1207,9 +1347,12 @@ def build_mcp_router(
                             "instructions": (
                                 "Controls home Wi-Fi/LAN device and group pauses via ARP blackholing. "
                                 "Call list_groups or list_devices first to verify exact names/IDs before pausing. "
+                                "For one-off future pauses (e.g. 'turn off wifi for the kids at 8pm'), use "
+                                "pause_group or pause_device with starts_at='20:00' (and optional ends_at or "
+                                "duration_minutes) — do NOT call create_schedule unless the user wants a recurring schedule. "
                                 "Protected devices (gateway, host PC, admin devices) can never be paused or deleted. "
                                 "Precedence: protected always allowed > device rule/schedule > group rule/schedule "
-                                "(block wins across multiple groups). Use duration_minutes for timed pauses/overrides."
+                                "(block wins across multiple groups)."
                             ),
                         },
                     ),

@@ -29,8 +29,10 @@ from app.reconciler import Reconciler
 from app.resolver import (
     is_rule_active,
     load_snapshot_from_db,
+    pick_pending_rule,
     resolve_all_devices,
     resolve_groups,
+    resolve_manual_rule_window,
 )
 
 logging.basicConfig(
@@ -75,6 +77,8 @@ class GroupUpdate(BaseModel):
 class RuleRequest(BaseModel):
     action: Literal["block", "allow"]
     duration_minutes: int | None = Field(default=None, ge=1, le=60 * 24 * 30)
+    starts_at: str | None = Field(default=None, max_length=64)
+    ends_at: str | None = Field(default=None, max_length=64)
 
 
 class ScheduleCreate(BaseModel):
@@ -239,36 +243,75 @@ def create_app(
         duration_minutes: int | None,
         actor: str,
         label: str,
-    ) -> int:
+        starts_at: str | None = None,
+        ends_at: str | None = None,
+    ) -> tuple[int, str, str | None, bool]:
         now = datetime.now(timezone.utc)
         now_iso = format_utc_iso(now)
-        ends_iso = (
-            format_utc_iso(now + timedelta(minutes=duration_minutes))
-            if duration_minutes is not None
-            else None
-        )
-        # Replace any prior manual rules for the same target to keep rule history tidy
-        conn.execute(
-            "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
-            (target_type, target_id),
-        )
+        try:
+            start_dt, end_dt, is_future = resolve_manual_rule_window(
+                starts_at=starts_at,
+                ends_at=ends_at,
+                duration_minutes=duration_minutes,
+                tz_name=settings.timezone,
+                now_utc=now,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        starts_iso = format_utc_iso(start_dt)
+        ends_iso = format_utc_iso(end_dt) if end_dt is not None else None
+
+        if is_future:
+            # Replace only existing future pending manual rules so an active rule isn't disturbed
+            conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual' AND starts_at > ?",
+                (target_type, target_id, now_iso),
+            )
+        else:
+            # Immediate rule replaces prior manual rules for this target
+            conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
+                (target_type, target_id),
+            )
         cur = conn.execute(
             """
             INSERT INTO rules (target_type, target_id, action, source, schedule_id, starts_at, ends_at, created_at)
             VALUES (?, ?, ?, 'manual', NULL, ?, ?, ?)
             """,
-            (target_type, target_id, action, now_iso, ends_iso, now_iso),
+            (target_type, target_id, action, starts_iso, ends_iso, now_iso),
         )
-        dur_text = f" for {duration_minutes}m" if duration_minutes else ""
-        log_audit(conn, actor, f"{target_type}_{action}", f"{label}{dur_text}")
-        return int(cur.lastrowid)
+        parts = [label]
+        if is_future:
+            parts.append(f"at {starts_iso}")
+        if duration_minutes:
+            parts.append(f"for {duration_minutes}m")
+        elif ends_iso:
+            parts.append(f"until {ends_iso}")
+        log_audit(conn, actor, f"{target_type}_{action}", " ".join(parts))
+        return int(cur.lastrowid), starts_iso, ends_iso, is_future
 
-    def _clear_manual_rules(conn, target_type: str, target_id: int, actor: str, label: str) -> int:
-        cur = conn.execute(
-            "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
-            (target_type, target_id),
-        )
-        log_audit(conn, actor, f"{target_type}_clear", label)
+    def _clear_manual_rules(
+        conn,
+        target_type: str,
+        target_id: int,
+        actor: str,
+        label: str,
+        pending_only: bool = False,
+    ) -> int:
+        if pending_only:
+            now_iso = utc_now_iso()
+            cur = conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual' AND starts_at > ?",
+                (target_type, target_id, now_iso),
+            )
+            log_audit(conn, actor, f"{target_type}_clear_pending", label)
+        else:
+            cur = conn.execute(
+                "DELETE FROM rules WHERE target_type = ? AND target_id = ? AND source = 'manual'",
+                (target_type, target_id),
+            )
+            log_audit(conn, actor, f"{target_type}_clear", label)
         return cur.rowcount
 
     def _reconcile_sync() -> None:
@@ -317,6 +360,7 @@ def create_app(
             raw = raw_devs[d.id]
             st = resolved_devs[d.id]
             enf = enforce_rows.get(d.id)
+            pend = pick_pending_rule(rule_records, "device", d.id, now_utc)
             devices_out.append(
                 {
                     "id": d.id,
@@ -337,6 +381,16 @@ def create_app(
                     "source": st.source,
                     "ends_at": format_utc_iso(st.ends_at) if st.ends_at else None,
                     "has_manual_override": ("device", d.id) in active_manual_targets,
+                    "pending_rule": (
+                        {
+                            "id": pend.id,
+                            "action": pend.action,
+                            "starts_at": format_utc_iso(pend.starts_at),
+                            "ends_at": format_utc_iso(pend.ends_at) if pend.ends_at else None,
+                        }
+                        if pend
+                        else None
+                    ),
                     "enforced_blocked": bool(enf["blocked"]) if enf else False,
                     "enforced_since": enf["since"] if enf else None,
                     # Is the pause actually in effect on the network? None when not paused.
@@ -354,6 +408,7 @@ def create_app(
         groups_out = []
         for g in group_records:
             gst = resolved_groups[g.id]
+            pend = pick_pending_rule(rule_records, "group", g.id, now_utc)
             if g.is_system:
                 members = [d for d in dev_records if not d.protected]
             else:
@@ -372,6 +427,16 @@ def create_app(
                     "source": gst.source,
                     "ends_at": format_utc_iso(gst.ends_at) if gst.ends_at else None,
                     "has_manual_override": ("group", g.id) in active_manual_targets,
+                    "pending_rule": (
+                        {
+                            "id": pend.id,
+                            "action": pend.action,
+                            "starts_at": format_utc_iso(pend.starts_at),
+                            "ends_at": format_utc_iso(pend.ends_at) if pend.ends_at else None,
+                        }
+                        if pend
+                        else None
+                    ),
                 }
             )
 
@@ -512,20 +577,39 @@ def create_app(
                     detail="Cannot block a protected device. Unprotect it first if intended.",
                 )
             label = str(row["name"] or row["hostname"] or row["mac"])
-            rule_id = _insert_manual_rule(
-                conn, "device", device_id, payload.action, payload.duration_minutes, "ui", label
+            rule_id, starts_iso, ends_iso, is_future = _insert_manual_rule(
+                conn,
+                "device",
+                device_id,
+                payload.action,
+                payload.duration_minutes,
+                "ui",
+                label,
+                starts_at=payload.starts_at,
+                ends_at=payload.ends_at,
             )
         _reconcile_sync()
-        return {"ok": True, "rule_id": rule_id}
+        return {
+            "ok": True,
+            "rule_id": rule_id,
+            "starts_at": starts_iso,
+            "ends_at": ends_iso,
+            "scheduled": is_future,
+        }
 
     @app.delete("/api/devices/{device_id}/rules", dependencies=[Depends(require_auth)])
-    def clear_device_rules(device_id: int) -> dict:
+    def clear_device_rules(
+        device_id: int,
+        pending_only: bool = Query(default=False),
+    ) -> dict:
         with db.connect() as conn:
             row = conn.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Device not found")
             label = str(row["name"] or row["hostname"] or row["mac"])
-            deleted = _clear_manual_rules(conn, "device", device_id, "ui", label)
+            deleted = _clear_manual_rules(
+                conn, "device", device_id, "ui", label, pending_only=pending_only
+            )
         _reconcile_sync()
         return {"ok": True, "cleared": deleted}
 
@@ -648,7 +732,7 @@ def create_app(
             row = conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Group not found")
-            rule_id = _insert_manual_rule(
+            rule_id, starts_iso, ends_iso, is_future = _insert_manual_rule(
                 conn,
                 "group",
                 group_id,
@@ -656,17 +740,30 @@ def create_app(
                 payload.duration_minutes,
                 "ui",
                 str(row["name"]),
+                starts_at=payload.starts_at,
+                ends_at=payload.ends_at,
             )
         _reconcile_sync()
-        return {"ok": True, "rule_id": rule_id}
+        return {
+            "ok": True,
+            "rule_id": rule_id,
+            "starts_at": starts_iso,
+            "ends_at": ends_iso,
+            "scheduled": is_future,
+        }
 
     @app.delete("/api/groups/{group_id}/rules", dependencies=[Depends(require_auth)])
-    def clear_group_rules(group_id: int) -> dict:
+    def clear_group_rules(
+        group_id: int,
+        pending_only: bool = Query(default=False),
+    ) -> dict:
         with db.connect() as conn:
             row = conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Group not found")
-            deleted = _clear_manual_rules(conn, "group", group_id, "ui", str(row["name"]))
+            deleted = _clear_manual_rules(
+                conn, "group", group_id, "ui", str(row["name"]), pending_only=pending_only
+            )
         _reconcile_sync()
         return {"ok": True, "cleared": deleted}
 
