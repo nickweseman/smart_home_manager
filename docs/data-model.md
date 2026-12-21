@@ -123,3 +123,15 @@ enforced once another device holds that IP:
 | `ip_conflict` | Another active record claims the same IP; skipped for safety. |
 | `dry_run` | Noop enforcer. |
 | `pending` | Not (yet) accepted by the enforcer (next reconcile pass, or refused by an enforcer guard). |
+
+## MCP Endpoint & Dual Auth (`POST /mcp`)
+Streamable HTTP JSON-RPC 2.0 endpoint supporting protocol versions `2025-11-25`, `2025-06-18`,
+`2025-03-26`, and `2024-11-05` (`GET /mcp` → `405 Allow: POST`, `DELETE /mcp` → `204`).
+
+- **Dual auth (on `/mcp`):**
+  1. **Static bearer token:** `scrypt` hash stored in git-ignored `data/mcp_token_hash.txt` (or `SHM_MCP_TOKEN_HASH`); grants full `wifi:read` + `wifi:write`. Minted via `.\.venv\Scripts\python.exe -m app.mcp_cli mint-token` (copies plaintext to Windows clipboard via `clip.exe`, never printed).
+  2. **OAuth 2.1 (`app/mcp_oauth.py`):** RFC 9728 (`/.well-known/oauth-protected-resource`, `.../mcp`), RFC 8414 (`/.well-known/oauth-authorization-server`), rate-limited/capped RFC 7591 DCR (`POST /oauth/register`) + optional static client fallback, PKCE `S256`-required `/oauth/authorize` (gated externally by whole-host Cloudflare Access PIN + CSRF-protected consent form), audience-bound HS256 JWT access tokens (`aud = https://<custom domain>/mcp`), and rotating SHA-256-hashed refresh tokens (`data/oauth_store.json`) with family-wide reuse revocation.
+- **Scopes (server-side enforced, fail-closed):**
+  - `wifi:read`: `get_status`, `list_devices`, `list_groups`, `list_schedules`, `get_audit_log`.
+  - `wifi:write`: every other tool (`pause_group`, `unpause_group`, `clear_group_override`, `pause_device`, `unpause_device`, `clear_device_override`, `create_group`, `update_group`, `delete_group`, `update_device`, `delete_device`, `create_schedule`, `update_schedule`, `delete_schedule`, `trigger_discovery`, `panic_release_all`).
+- **Safety invariants:** `protected` is immutable via MCP; protected devices can never be paused or deleted; system group `Everyone` cannot be edited or deleted; all MCP writes log `actor = "mcp:<client>"` in `audit_log` and reconcile immediately.

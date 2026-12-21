@@ -17,6 +17,14 @@ from pydantic import BaseModel, Field
 from app.config import Settings, is_valid_unicast_mac, normalize_mac
 from app.db import Database, format_utc_iso, log_audit, utc_now_iso
 from app.enforcers import BaseEnforcer, build_enforcer
+from app.mcp import build_mcp_router
+from app.mcp_auth import ParsedScryptHash, load_static_token_hash
+from app.mcp_oauth import (
+    OAuthServer,
+    load_or_create_signing_key,
+    load_public_url,
+    load_static_client,
+)
 from app.reconciler import Reconciler
 from app.resolver import (
     is_rule_active,
@@ -151,12 +159,32 @@ def create_app(
     cfg: Settings | None = None,
     enforcer: BaseEnforcer | None = None,
     start_background: bool = True,
+    mcp_static_token_hash: ParsedScryptHash | None = None,
+    oauth_server: OAuthServer | None = None,
 ) -> FastAPI:
     settings = cfg or Settings()
     db = Database(settings.db_path)
     db.init()
     active_enforcer = enforcer or build_enforcer(settings)
     reconciler = Reconciler(db=db, enforcer=active_enforcer, cfg=settings)
+
+    static_mcp_hash = (
+        mcp_static_token_hash
+        if mcp_static_token_hash is not None
+        else load_static_token_hash(settings.data_dir)
+    )
+    active_oauth = oauth_server
+    if active_oauth is None:
+        resolved_public_url = load_public_url(settings.data_dir, env_override=settings.public_url)
+        if resolved_public_url:
+            signing_key = load_or_create_signing_key(settings.data_dir)
+            static_client = load_static_client(settings.data_dir)
+            active_oauth = OAuthServer(
+                public_url=resolved_public_url,
+                signing_key=signing_key,
+                store_path=settings.data_dir / "oauth_store.json",
+                static_client=static_client,
+            )
 
     def require_auth(
         authorization: str | None = Header(default=None),
@@ -191,6 +219,7 @@ def create_app(
     app.state.db = db
     app.state.enforcer = active_enforcer
     app.state.reconciler = reconciler
+    app.state.oauth_server = active_oauth
 
     @app.middleware("http")
     async def no_cache_api_middleware(request: Request, call_next):
@@ -818,6 +847,19 @@ def create_app(
                 _insert_manual_rule(conn, "device", did, action, minutes, "shortcut", dname)
         _reconcile_sync()
         return {"ok": True, "device": dname, "action": action, "minutes": minutes}
+
+    if active_oauth is not None:
+        app.include_router(active_oauth.build_router())
+    app.include_router(
+        build_mcp_router(
+            db=db,
+            enforcer=active_enforcer,
+            reconciler=reconciler,
+            settings=settings,
+            static_token_hash=static_mcp_hash,
+            oauth_server=active_oauth,
+        )
+    )
 
     if STATIC_DIR.is_dir():
         app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

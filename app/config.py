@@ -102,3 +102,11 @@ class Settings:
     api_token: str = field(
         default_factory=lambda: os.getenv("SHM_API_TOKEN", "").strip()
     )
+    data_dir: Path = field(
+        default_factory=lambda: _resolve_db_path(
+            os.getenv("SHM_DATA_DIR", "data").strip() or "data"
+        )
+    )
+    public_url: str = field(
+        default_factory=lambda: os.getenv("SHM_PUBLIC_URL", "").strip()
+    )

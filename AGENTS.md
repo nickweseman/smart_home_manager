@@ -75,6 +75,13 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   - Not built (offer only if the live test still shows leaks): actively cutting a paused device's open
     connections (TCP RST injection from the gateway→blackhole frames the host PC receives). It wouldn't stop
     buffered video and does nothing for QUIC/UDP, so it's a second step at most.
+- **MCP endpoint + dual auth (2026-12-21):** **DONE & VERIFIED LIVE (external gates; LLM client connection untested until user connects).**
+  - Added Streamable HTTP MCP at `POST /mcp` (`GET /mcp` → `405 Allow: POST`, `DELETE /mcp` → `204`), zero new dependencies, supporting MCP protocol versions `2025-11-25` (Gemini), `2025-06-18`, `2025-03-26`, and `2024-11-05`.
+  - **Dual auth:** accepts either a static `scrypt`-hashed bearer token (stored in git-ignored `data/mcp_token_hash.txt`, separate from `SHM_API_TOKEN` so the browser PWA stays unchanged; minted to Windows clipboard via `.\.venv\Scripts\python.exe -m app.mcp_cli mint-token`) OR an OAuth 2.1 HS256 JWT access token (`app/mcp_oauth.py`: RFC 9728/8414 metadata, rate-limited/capped RFC 7591 DCR + optional static client fallback, PKCE `S256`-required CSRF-protected `/oauth/authorize`, `aud` = `https://<custom domain>/mcp`, rotating SHA-256-hashed refresh tokens with family-wide reuse revocation).
+  - **Full read-write tool surface (21 tools) with fail-closed scopes:** `wifi:read` (`get_status`, `list_devices`, `list_groups`, `list_schedules`, `get_audit_log`) and `wifi:write` (pause/unpause/clear overrides for groups & devices, group/device/schedule CRUD, `trigger_discovery`, `panic_release_all`). `protected` is immutable via MCP; protected devices can never be paused or deleted; `Everyone` cannot be edited/deleted; writes log `actor = "mcp:<client>"`.
+  - **Cloudflare Access (3-app layout on the custom domain):** existing whole-host `Nick only` One-time PIN app covers `/`, `/api/*`, and `/oauth/authorize`; added two `AI bypass` apps for `/mcp` and `/.well-known/oauth-*` + `/oauth/token` + `/oauth/register`.
+  - **Instant OAuth revocation (static bearer unaffected):** run `.\.venv\Scripts\python.exe -m app.mcp_cli revoke-oauth` (deletes `data/oauth_signing_key.txt` and `data/oauth_store.json`) and restart `SmartHomeManager` in Task Scheduler.
+  - **Verification (2026-12-21):** `141 passed` (`.\.venv\Scripts\pytest.exe`, including 10 new tests in `tests/test_mcp.py`); live external checks on the custom domain: `GET /`, `GET /api/health`, `GET /oauth/authorize` → `302` to Access PIN; `GET /.well-known/oauth-protected-resource`, `.../mcp`, `/.well-known/oauth-authorization-server` → `200` JSON; `POST /oauth/token` (empty) → `401`; `POST /oauth/register` (`{}`) → `400`; `POST /mcp` (no auth) → `401` with `WWW-Authenticate` `resource_metadata`; `GET /mcp` → `405`; local `/api/health` → `200` live ARP. Gemini / Claude / Muse live client connection not yet tested.
 - **No phase is in progress.** The next session starts fresh and should ask the user what to do next.
   Candidate follow-ups are listed under "Open follow-ups" below; do not start them unasked.
 - **Fallback (not built; only if ARP fails again):** `app/enforcers/bgw_packetfilter.py`
@@ -117,7 +124,15 @@ The work goes in phases; do one phase at a time and stop for the user's check.
 
 ## Layout
 - `app/main.py`: FastAPI REST API, lifespan startup/shutdown, `Cache-Control: no-store` middleware
-  for `/api/*`, iOS Shortcuts endpoints, static PWA mount.
+  for `/api/*`, iOS Shortcuts endpoints, MCP + OAuth 2.1 routers, static PWA mount.
+- `app/mcp.py`: Streamable HTTP MCP JSON-RPC 2.0 endpoint (`/mcp`) with 21 read/write tools,
+  fail-closed `wifi:read`/`wifi:write` scope enforcement, and immutable-`protected` guardrails.
+- `app/mcp_auth.py`: Dual auth (`scrypt` static bearer token + OAuth 2.1 JWT), per-IP failed-attempt
+  limiter (`CF-Connecting-IP` on loopback).
+- `app/mcp_oauth.py`: OAuth 2.1 Authorization Server (RFC 9728/8414 metadata, rate-limited/capped
+  RFC 7591 DCR, optional static client fallback, PKCE `S256` + CSRF consent form, HS256 `aud`-bound
+  access tokens, rotating SHA-256-hashed refresh tokens with family-wide reuse revocation).
+- `app/mcp_cli.py`: CLI (`mint-token` with `clip.exe` clipboard delivery, `revoke-oauth`, `status`).
 - `app/config.py`: `.env` + environment variable settings (`SHM_*`), MAC normalization.
 - `app/db.py`: SQLite schema initialization, idempotent column migrations (`favorite`, `vendor`),
   UTC timestamp helpers, audit logging, built-in `Everyone` group.
@@ -150,7 +165,7 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     Startup scheduled task (`NT AUTHORITY\SYSTEM`, highest privileges, no 72h timeout).
 - `docs/data-model.md`: SQLite schema, precedence rules, overnight schedule math, and API contract.
   **Read it before touching data or resolver logic.**
-- `tests/` (131 tests, all passing as of 2026-12-20):
+- `tests/` (141 tests, all passing as of 2026-12-21):
   - `test_resolver.py`: precedence, overrides, schedules, DST, BGW HTML & vendor helpers, `ArpEnforcer`
     blackhole/guard tests.
   - `test_api.py`: end-to-end API, favorites, delete, legacy DB migration, shortcuts, panic, auth, and
@@ -161,6 +176,9 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     and the reconciler's `recently_active` flag.
   - `test_enforcement_status.py`: per-device enforcement status codes, router confirmation, and
     blocked-device IP-change tracking (including unsafe-IP rejections).
+  - `test_mcp.py`: static `scrypt` bearer auth, OAuth 2.1 discovery/DCR/PKCE/CSRF/refresh rotation &
+    family reuse revocation/audience & expiry & revocation/scope enforcement/static client fallback,
+    and read/write MCP tools + `protected` immutability guards.
 
 ## Critical Hard-Won Gotchas (Do Not Regress)
 1. **Windows Npcap ARP loopback self-poisoning (`app/enforcers/arp.py`):**
