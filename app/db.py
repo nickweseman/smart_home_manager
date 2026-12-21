@@ -166,7 +166,9 @@ class Database:
         """Write a consistent SQLite online backup to ``dest``.
 
         Stages the snapshot next to the live DB (outside cloud-synced folders) and
-        atomically moves it into place so sync clients only ever see one clean file.
+        copies it into ``dest`` so cloud sync clients only see one clean file and
+        Windows NTFS inherits the destination folder's ACL (important when the
+        service runs as NT AUTHORITY\\SYSTEM and backs up into a user OneDrive folder).
         """
         dest_path = Path(dest)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,19 +187,14 @@ class Database:
             last_err: OSError | None = None
             for attempt in range(3):
                 try:
-                    os.replace(tmp_path, dest_path)
+                    dest_path.unlink(missing_ok=True)
+                    shutil.copyfile(tmp_path, dest_path)
                     last_err = None
                     break
                 except PermissionError as exc:
                     last_err = exc
                     if attempt < 2:
                         time.sleep(0.5)
-                except OSError:
-                    # Cross-volume move fallback
-                    shutil.copy2(tmp_path, dest_path)
-                    tmp_path.unlink(missing_ok=True)
-                    last_err = None
-                    break
             if last_err is not None:
                 raise last_err
             return dest_path
