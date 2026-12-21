@@ -497,6 +497,10 @@
     openModal(
       `${verb} ${label}`,
       `
+        <div class="field">
+          <label for="rule-start-time">Start at (optional, one-time — leave blank for now)</label>
+          <input id="rule-start-time" type="time" />
+        </div>
         <div class="duration-grid">
           <button class="btn ${action === "block" ? "btn-danger" : "btn-primary"}" data-dur="" type="button">Until turned off</button>
           <button class="btn" data-dur="15" type="button">15 minutes</button>
@@ -506,13 +510,9 @@
           <button class="btn" data-dur="480" type="button">8 hours</button>
         </div>
         <div class="field">
-          <label for="rule-start-time">Start at (optional, one-time — leave blank for now)</label>
-          <input id="rule-start-time" type="time" />
-        </div>
-        <div class="field">
-          <label for="custom-mins">Or custom minutes</label>
+          <label for="custom-mins">Or custom minutes (blank = until turned off)</label>
           <div style="display:flex;gap:8px;">
-            <input id="custom-mins" type="number" min="1" max="43200" placeholder="e.g. 45" />
+            <input id="custom-mins" type="number" min="1" max="43200" placeholder="Until turned off" />
             <button id="btn-apply-custom" class="btn btn-primary" type="button">Apply</button>
           </div>
         </div>
@@ -554,7 +554,12 @@
     });
 
     document.getElementById("btn-apply-custom").addEventListener("click", () => {
-      const val = parseInt(document.getElementById("custom-mins").value, 10);
+      const raw = document.getElementById("custom-mins").value.trim();
+      if (!raw) {
+        submit(null);
+        return;
+      }
+      const val = parseInt(raw, 10);
       if (!val || val < 1) {
         showToast("Enter a positive number of minutes", true);
         return;
