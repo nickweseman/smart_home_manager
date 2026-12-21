@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from app.config import Settings, normalize_mac
 from app.db import Database, log_audit, utc_now_iso
@@ -33,6 +35,7 @@ class Reconciler:
         self._last_reconcile_at: str = ""
         self._last_discovery_at: str = ""
         self._last_discovery_source: str = ""
+        self._last_backup_at: str = ""
         self._host_macs = get_local_host_macs(cfg.gateway_ip)
         self._host_ip = get_local_host_ip(cfg.gateway_ip)
         # device_id -> why a paused device is / is not handed to the enforcer (last pass)
@@ -46,6 +49,10 @@ class Reconciler:
             asyncio.create_task(self._reconcile_loop(), name="shm-reconcile"),
             asyncio.create_task(self._discovery_loop(), name="shm-discovery"),
         ]
+        if self.cfg.backup_path is not None:
+            self._tasks.append(
+                asyncio.create_task(self._backup_loop(), name="shm-backup")
+            )
 
     async def stop(self) -> None:
         self._stop.set()
@@ -219,6 +226,45 @@ class Reconciler:
             except asyncio.TimeoutError:
                 pass
 
+    def backup_once(self) -> Path | None:
+        if self.cfg.backup_path is None:
+            return None
+        dest = self.db.backup_to(self.cfg.backup_path)
+        self._last_backup_at = utc_now_iso()
+        logger.info("SQLite backup written to %s", dest)
+        return dest
+
+    async def _backup_loop(self) -> None:
+        assert self.cfg.backup_path is not None
+        interval = max(60.0, self.cfg.backup_interval)
+        # Skip an immediate backup on restart if a fresh snapshot already exists.
+        initial_delay = 0.0
+        try:
+            if self.cfg.backup_path.is_file():
+                age = max(0.0, time.time() - self.cfg.backup_path.stat().st_mtime)
+                if age < interval:
+                    initial_delay = interval - age
+        except OSError:
+            initial_delay = 0.0
+
+        if initial_delay > 0.0:
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=initial_delay)
+                return
+            except asyncio.TimeoutError:
+                pass
+
+        while not self._stop.is_set():
+            try:
+                await asyncio.to_thread(self.backup_once)
+            except Exception as exc:
+                logger.exception("SQLite backup failed: %s", exc)
+
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+
     def _handle_enforcer_ip_change(self, device_id: int, mac: str, old_ip: str, new_ip: str) -> None:
         """A blocked device was seen sending ARP from a new IP: record it like discovery would."""
         with self.db.connect() as conn:
@@ -269,4 +315,5 @@ class Reconciler:
             "last_reconcile_at": self._last_reconcile_at,
             "last_discovery_at": self._last_discovery_at,
             "last_discovery_source": self._last_discovery_source,
+            "last_backup_at": self._last_backup_at,
         }

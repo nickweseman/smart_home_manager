@@ -8,8 +8,32 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $ProjectRoot
 
 $PythonExe = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-$LogFile = Join-Path $ProjectRoot "smart_home_manager.log"
-$PrevLogFile = Join-Path $ProjectRoot "smart_home_manager.prev.log"
+
+# Optional SHM_LOG_DIR (from env or .env) keeps live logs outside cloud-synced folders.
+$LogDir = $env:SHM_LOG_DIR
+if (-not $LogDir) {
+    $envFile = Join-Path $ProjectRoot ".env"
+    if (Test-Path $envFile) {
+        foreach ($rawLine in (Get-Content -Path $envFile -ErrorAction SilentlyContinue)) {
+            $line = $rawLine.Trim()
+            if ($line -match '^SHM_LOG_DIR\s*=\s*(.+)$') {
+                $LogDir = $Matches[1].Trim().Trim('"').Trim("'")
+                break
+            }
+        }
+    }
+}
+if ($LogDir) {
+    if (-not [System.IO.Path]::IsPathRooted($LogDir)) {
+        $LogDir = Join-Path $ProjectRoot $LogDir
+    }
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+} else {
+    $LogDir = $ProjectRoot
+}
+
+$LogFile = Join-Path $LogDir "smart_home_manager.log"
+$PrevLogFile = Join-Path $LogDir "smart_home_manager.prev.log"
 
 function Write-Log([string]$Message) {
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"

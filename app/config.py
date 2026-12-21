@@ -68,6 +68,13 @@ def _resolve_db_path(raw: str) -> Path:
     return path
 
 
+def _resolve_optional_path(raw: str) -> Path | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    return _resolve_db_path(cleaned)
+
+
 @dataclass(frozen=True)
 class Settings:
     enforcer: str = field(
@@ -109,4 +116,12 @@ class Settings:
     )
     public_url: str = field(
         default_factory=lambda: os.getenv("SHM_PUBLIC_URL", "").strip()
+    )
+    backup_path: Path | None = field(
+        default_factory=lambda: _resolve_optional_path(
+            os.getenv("SHM_BACKUP_PATH", "")
+        )
+    )
+    backup_interval: float = field(
+        default_factory=lambda: float(os.getenv("SHM_BACKUP_INTERVAL", "86400"))
     )

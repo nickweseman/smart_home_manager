@@ -83,6 +83,10 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   - **Instant OAuth revocation (static bearer unaffected):** run `.\.venv\Scripts\python.exe -m app.mcp_cli revoke-oauth` (deletes `data/oauth_signing_key.txt` and `data/oauth_store.json`) and restart `SmartHomeManager` in Task Scheduler.
   - **On-demand one-off scheduled downtime (`32041cb`):** `POST /api/groups/{id}/rule`, `POST /api/devices/{id}/rule`, and MCP `pause_group`/`unpause_group`/`pause_device`/`unpause_device` accept optional `starts_at` and `ends_at` (24-hour local `HH:MM` resolving to the next upcoming occurrence in `America/Chicago`, or ISO-8601; overnight `ends_at` wraps to the next day; `duration_minutes` measured from `starts_at`) using `rules.starts_at` without creating a recurring schedule in the Schedules tab. `GET /api/state` and MCP `get_status`/`list_groups`/`list_devices` expose `pending_rule` (`pending_one_off`), `DELETE .../rules?pending_only=true` and `clear_*_override(pending_only=True)` cancel pending rules without disturbing active ones, and the PWA Pause/Allow modal + cards (`index.html?v=6`) include a **Start at** picker at the top (blank custom minutes defaults to "Until turned off" on Apply), pending badge, and **Cancel Scheduled** button.
   - **Verification (2026-12-21):** `143 passed` (`.\.venv\Scripts\pytest.exe`, including 12 tests in `tests/test_mcp.py`); live external checks on the custom domain: `GET /`, `GET /api/health`, `GET /oauth/authorize` → `302` to Access PIN; `GET /.well-known/oauth-protected-resource`, `.../mcp`, `/.well-known/oauth-authorization-server` → `200` JSON; `POST /oauth/token` (empty) → `401`; `POST /oauth/register` (`{}`) → `400`; `POST /mcp` (no auth) → `401` with `WWW-Authenticate` `resource_metadata`; `GET /mcp` → `405`; local `/api/health` → `200` live ARP. Service restarted by Nick after both deploys and confirmed working; Gemini / Claude / Muse live client connection not yet tested.
+- **Runtime state outside OneDrive + daily SQLite backup (2026-12-21):** **DONE; awaiting service restart & cleanup verification.**
+  - Added optional `SHM_BACKUP_PATH` and `SHM_BACKUP_INTERVAL` (default `86400` s) in `app/config.py`, `Database.backup_to()` in `app/db.py` (SQLite online backup API staged next to live DB and atomically moved into place), background `_backup_loop()` in `app/reconciler.py`, and `SHM_LOG_DIR` support in `scripts/run_server.ps1`.
+  - Migrated live runtime paths in local `.env` to `C:\ProgramData\SmartHomeManager\` (`smart_home_manager.db`, `data\`, `logs\`) with daily clean SQLite snapshots to the user's OneDrive backup folder, eliminating OneDrive sync churn and live-SQLite lock contention.
+  - **Verification (2026-12-21):** `147 passed` (`.\.venv\Scripts\pytest.exe`, including 4 new tests in `tests/test_backup.py`). Pending: user restarts `SmartHomeManager` in Task Scheduler, verify live health + logs + backup snapshot, then remove old runtime files from the OneDrive repo folder.
 - **No phase is in progress.** The next session starts fresh and should ask the user what to do next.
   Candidate follow-ups are listed under "Open follow-ups" below; do not start them unasked.
 - **Fallback (not built; only if ARP fails again):** `app/enforcers/bgw_packetfilter.py`
@@ -166,7 +170,7 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     Startup scheduled task (`NT AUTHORITY\SYSTEM`, highest privileges, no 72h timeout).
 - `docs/data-model.md`: SQLite schema, precedence rules, overnight schedule math, and API contract.
   **Read it before touching data or resolver logic.**
-- `tests/` (143 tests, all passing as of 2026-12-21):
+- `tests/` (147 tests, all passing as of 2026-12-21):
   - `test_resolver.py`: precedence, overrides, schedules, DST, BGW HTML & vendor helpers, `ArpEnforcer`
     blackhole/guard tests.
   - `test_api.py`: end-to-end API, favorites, delete, legacy DB migration, shortcuts, panic, auth, and
@@ -175,6 +179,7 @@ The work goes in phases; do one phase at a time and stop for the user's check.
     references, enforcer guard edge cases, and the `BLACKHOLE_MAC` self-cancel regression.
   - `test_arp_liveness.py`: batched unicast probes, sticky liveness, router-side grace, start bursts,
     and the reconciler's `recently_active` flag.
+  - `test_backup.py`: SQLite online `Database.backup_to()` snapshots and reconciler backup loop timing.
   - `test_enforcement_status.py`: per-device enforcement status codes, router confirmation, and
     blocked-device IP-change tracking (including unsafe-IP rejections).
   - `test_mcp.py`: static `scrypt` bearer auth, OAuth 2.1 discovery/DCR/PKCE/CSRF/refresh rotation &

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,3 +161,45 @@ class Database:
             raise
         finally:
             conn.close()
+
+    def backup_to(self, dest: Path | str) -> Path:
+        """Write a consistent SQLite online backup to ``dest``.
+
+        Stages the snapshot next to the live DB (outside cloud-synced folders) and
+        atomically moves it into place so sync clients only ever see one clean file.
+        """
+        dest_path = Path(dest)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_name(f".{self.path.name}.{os.getpid()}.bak.tmp")
+        try:
+            src = sqlite3.connect(str(self.path), timeout=30.0)
+            try:
+                dst = sqlite3.connect(str(tmp_path), timeout=30.0)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+
+            last_err: OSError | None = None
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, dest_path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        time.sleep(0.5)
+                except OSError:
+                    # Cross-volume move fallback
+                    shutil.copy2(tmp_path, dest_path)
+                    tmp_path.unlink(missing_ok=True)
+                    last_err = None
+                    break
+            if last_err is not None:
+                raise last_err
+            return dest_path
+        finally:
+            tmp_path.unlink(missing_ok=True)
