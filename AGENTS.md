@@ -274,6 +274,10 @@ The work goes in phases; do one phase at a time and stop for the user's check.
   shell is not elevated, so `Start-ScheduledTask` fails with "Access is denied": ask the user to restart.
 - Live `.env` must keep `SHM_ENFORCER=arp` and `SHM_ARP_INTERVAL=0.5`. The API token is in `.env`;
   read it locally for `curl` diagnostics against `http://127.0.0.1:8000`, never print or commit it.
+- Live runtime files live outside OneDrive in `C:\ProgramData\SmartHomeManager\` (`smart_home_manager.db`,
+  `data\`, and `logs\smart_home_manager.log`), configured via `SHM_DB_PATH`, `SHM_DATA_DIR`, and
+  `SHM_LOG_DIR` in `.env`, with a clean daily SQLite backup written to the user's OneDrive backup
+  folder via `SHM_BACKUP_PATH`.
 
 ## Decided: do not raise again
 - **No hardware purchases** (no third-party router, no Raspberry Pi). Stay on AT&T BGW320-500 + existing always-on PC.
